@@ -24,9 +24,9 @@ else
 	mkdir certificates
 	fi
 	echo "Generate Test CA Key"
-	openssl ecparam -out $IFX_CERT_KEY -name prime256v1 -genkey
+	openssl ecparam -out $IFX_CERT_KEY -name P-521 -genkey
 	echo "Generate Test CA Certificate"
-	openssl req -new -x509 -days 3650 -key $IFX_CERT_KEY -subj "/CN=Infineon OPTIGA(TM) Trust M Test CA/O=Infineon Technologies AG/OU=OPTIGA(TM)/C=DE" -out $IFX_CERT_PATH
+	openssl req -new -x509 -days 3650 -key $IFX_CERT_KEY -SHA512 -subj "/CN=Infineon OPTIGA(TM) Trust M Test CA/O=Infineon Technologies AG/OU=OPTIGA(TM)/C=DE" -out $IFX_CERT_PATH
 fi
 
 echo "Worked OpenSC pkcs11-tool command examples:"

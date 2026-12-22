@@ -1,5 +1,5 @@
 // Copyright (c) 2020 Infineon Technologies AG
-// SPDX-FileCopyrightText: 2024 Infineon Technologies AG
+// SPDX-FileCopyrightText: 2026 Infineon Technologies AG
 //
 // SPDX-License-Identifier: MIT
 
@@ -29,7 +29,7 @@
 #include "pkcs11_optiga_trustm.h"
 
 #ifndef USE_OPTIGA_SHA
-#include "mbedtls/sha256.h"
+#include "psa/crypto.h"
 #endif
 
 #ifdef __linux__
@@ -44,7 +44,7 @@ static uint8_t sem_initialized = 0;
 #define LIBRARY_DESCRIPTION "OPTIGA Trust M"
 
 #define LIBRARY_VERSION_MAJOR 2
-#define LIBRARY_VERSION_MINOR 25
+#define LIBRARY_VERSION_MINOR 26
 
 #define FIRMWARE_VERSION_MAJOR 3
 #define FIRMWARE_VERSION_MINOR 0
@@ -68,7 +68,7 @@ static const uint8_t rsa_public_exponent[] = {0x01, 0x00, 0x01};  // 65537 in he
 #define MAX_NUM_OBJECTS \
     21 /* also defined in pkcs11_optiga_trustm.h. Repeated here to ensure the same value */
 
-#define pkcs11NO_OPERATION ((CK_MECHANISM_TYPE)0xFFFFFFFFF)
+#define pkcs11NO_OPERATION ((CK_MECHANISM_TYPE)0xFFFFFFFF)
 
 /* The size of the buffer malloc'ed for the exported public key in C_GenerateKeyPair */
 #define pkcs11OBJECT_CERTIFICATE_MAX_SIZE 1728
@@ -192,7 +192,7 @@ uint8_t ec_param_BP512[] = pkcs11DER_ENCODED_OID_BP512;
 typedef struct pkcs11_object_t {
     //  CK_OBJECT_HANDLE logical_object_handle;     /* 1,2,... */
     CK_SLOT_ID slot_id;
-    CK_BYTE text_label[MAX_LABEL_LENGTH + 1]; /* Object Label text "0xE0E0" */
+    CK_BYTE text_label[MAX_LABEL_LENGTH + 1]; /* Object Label text "PubKey, Cert, PrvKey" */
     CK_LONG physical_oid; /* Object's physical Optiga Trust M address*/
     CK_OBJECT_CLASS object_class; /* CKO_CERTIFICATE, CKO_PUBLIC_KEY, CKO_PRIVATE_KEY */
     CK_KEY_TYPE key_type; /* Key type: ECC or RSA */
@@ -514,7 +514,7 @@ typedef struct pkcs11_session {
 #ifdef USE_OPTIGA_SHA
     optiga_sha256_ctx_t sha256_ctx;
 #else
-    mbedtls_sha256_context sha256_ctx;
+    psa_hash_operation_t sha_ctx;
 #endif
     CK_ULONG rsa_key_size;
     CK_ULONG ec_key_size;
@@ -542,7 +542,8 @@ pal_os_lock_t optiga_mutex;
         LOGOPEN \
         PKCS11_PRINT("ERROR: CKR_CRYPTOKI_NOT_INITIALIZED\r\n"); \
         return CKR_CRYPTOKI_NOT_INITIALIZED; \
-    }
+    } \
+    PKCS11_DEBUG("TRACE[%d]: Enter %s\r\n", getpid(), __func__);
 
 /**************
     Macro executed at the beginning of each PKCS#11 function using a session.
@@ -552,16 +553,14 @@ pal_os_lock_t optiga_mutex;
 **************/
 #define PKCS11_MODULE_INITIALIZED_AND_SESSION_VALID(xSession) \
     PKCS11_MODULE_INITIALIZED \
-    if ((p_pkcs11_session_t)xSession == NULL) \
-        return CKR_SESSION_HANDLE_INVALID; \
-    if (((p_pkcs11_session_t)xSession)->opened != CK_TRUE) { \
-        PKCS11_PRINT("ERROR: %s: Invalid session or session not opened\r\n", __func__); \
-        return CKR_SESSION_CLOSED; \
-    } \
     p_pkcs11_session_t pxSession = get_session_pointer(xSession); \
     if (pxSession == NULL) { \
         PKCS11_PRINT("ERROR: %s: Invalid session handle\r\n", __func__); \
         return CKR_SESSION_HANDLE_INVALID; \
+    } \
+    if (pxSession->opened != CK_TRUE) { \
+        PKCS11_PRINT("ERROR: %s: Invalid session or session not opened\r\n", __func__); \
+        return CKR_SESSION_CLOSED; \
     } \
     PKCS11_DEBUG("TRACE: Enter %s. Session: 0x%X\r\n", __func__, pxSession);
 
@@ -625,6 +624,7 @@ void Semaphore_Initialize() {
     sem_timeout.tv_nsec = 0xffff;
     sem_initialized = 1;
 #endif
+    pal_os_lock_acquire(&optiga_mutex);
 }
 /*-------------------------------------------------------------------------
    Shutdown/Destroy Semaphores
@@ -637,6 +637,7 @@ void Semaphore_Shutdown() {
 #endif
     sem_initialized = 0;
 #endif
+    pal_os_lock_release(&optiga_mutex);
 }
 /*-------------------------------------------------------------------------
    Wait until Semaphore released (with timeout)
@@ -845,7 +846,7 @@ CK_RV optiga_trustm_sign_data(
     uint8_t *pucData,
     int ulDataLen,
     CK_BYTE_PTR pucSignature,
-    CK_ULONG xSignatureLength
+    CK_ULONG_PTR pxSignatureLength
 ) {
     optiga_lib_status_t optiga_lib_return = OPTIGA_UTIL_ERROR;
     /* Signature Length + 3x2 bytes reserved for DER tags */
@@ -853,6 +854,12 @@ CK_RV optiga_trustm_sign_data(
     uint16_t ecSignatureLength = sizeof(ecSignature);
     optiga_rsa_signature_scheme_t rsa_signature_scheme = 0;
     uint8_t data_pos = 0;
+    CK_ULONG xSignatureLength;
+
+    if (pucData == NULL || pucSignature == NULL || pxSignatureLength == NULL) {
+        return CKR_ARGUMENTS_BAD;
+    }
+    xSignatureLength = *pxSignatureLength;
     HEXDUMP("TRACE: C_Sign...: Signing data: ", pucData, ulDataLen);
 
     trustm_TimerStart();
@@ -887,7 +894,10 @@ CK_RV optiga_trustm_sign_data(
             );
             return optiga_lib_return;
         }
-        asn1_to_ecdsa_rs(ecSignature, ecSignatureLength, pucSignature, xSignatureLength);
+        if (!asn1_to_ecdsa_rs(ecSignature, ecSignatureLength, pucSignature, xSignatureLength)) {
+            PKCS11_PRINT("ERROR: C_Sign...(ECC): Failed to convert signature to R|S format\r\n");
+            return CKR_FUNCTION_FAILED;
+        }
     } else if (CKR_OK == set_valid_rsa_signature_scheme(sign_mechanism, &rsa_signature_scheme)) {
         PKCS11_DEBUG(
             "TRACE: C_Sign...(RSA): OID: 0x%X. Signature scheme: 0x%X\r\n",
@@ -899,27 +909,33 @@ CK_RV optiga_trustm_sign_data(
             case OPTIGA_RSASSA_PKCS1_V15_SHA256: {
                 if (ulDataLen == 32) {
                     data_pos = 0;
-                } else {
+                } else if (ulDataLen == SHA256_RSA_PKCS_PSS_HEADER_LENGTH + 32) {
                     data_pos = SHA256_RSA_PKCS_PSS_HEADER_LENGTH;
                     ulDataLen = 32;
+                } else {
+                    return CKR_DATA_LEN_RANGE;
                 }
                 break;
             }
             case OPTIGA_RSASSA_PKCS1_V15_SHA384: {
-                if (ulDataLen == 64) {
+                if (ulDataLen == 48) {
                     data_pos = 0;
-                } else {
+                } else if (ulDataLen == SHA384_RSA_PKCS_PSS_HEADER_LENGTH + 48) {
                     data_pos = SHA384_RSA_PKCS_PSS_HEADER_LENGTH;
-                    ulDataLen = 64;
+                    ulDataLen = 48;
+                } else {
+                    return CKR_DATA_LEN_RANGE;
                 }
                 break;
             }
             case OPTIGA_RSASSA_PKCS1_V15_SHA512: {
                 if (ulDataLen == 64) {
                     data_pos = 0;
-                } else {
+                } else if (ulDataLen == SHA512_RSA_PKCS_PSS_HEADER_LENGTH + 64) {
                     data_pos = SHA512_RSA_PKCS_PSS_HEADER_LENGTH;
                     ulDataLen = 64;
+                } else {
+                    return CKR_DATA_LEN_RANGE;
                 }
                 break;
             }
@@ -944,8 +960,6 @@ CK_RV optiga_trustm_sign_data(
             BUSY_WAIT_TIME_OUT,
             "optiga_crypt_rsa_sign"
         );
-        memcpy(pucSignature, rsaSignature, rsaSignatureLength);
-        xSignatureLength = rsaSignatureLength;
         if (OPTIGA_LIB_SUCCESS != optiga_lib_return) {
             PKCS11_PRINT(
                 "ERROR: C_Sign...(RSA): 'optiga_crypt_sign' failed. Returned: 0x%04X\r\n",
@@ -953,6 +967,11 @@ CK_RV optiga_trustm_sign_data(
             );
             return optiga_lib_return;
         }
+        if (rsaSignatureLength > xSignatureLength) {
+            return CKR_BUFFER_TOO_SMALL;
+        }
+        memcpy(pucSignature, rsaSignature, rsaSignatureLength);
+        *pxSignatureLength = rsaSignatureLength;
     } else {
         PKCS11_PRINT("ERROR: C_Sign...: Wrong mechanism: 0x%X\r\n", sign_mechanism);
         return OPTIGA_UTIL_ERROR;
@@ -964,7 +983,7 @@ CK_RV optiga_trustm_sign_data(
         * 0x000030: 0d 7d 46 5b 44 72 40 06 a5 7b 06 84 0f d7 6e 0f .}F[Dr@..{....n.
         * 0x000040: 4b 45 7f 50                                     KE.P
         */
-    HEXDUMP("TRACE: C_Sign...: Signature: ", pucSignature, xSignatureLength);
+    HEXDUMP("TRACE: C_Sign...: Signature: ", pucSignature, *pxSignatureLength);
     return optiga_lib_return;
 }
 
@@ -980,10 +999,20 @@ CK_RV optiga_trustm_sign_data(
  * @return The object handle if operation was successful.
  * Returns CK_INVALID_HANDLE if unsuccessful.
  **************************************************************************/
-CK_OBJECT_HANDLE find_object_by_label(CK_SLOT_ID slot_id, char *pLabel, CK_LONG *plOptigaOid) {
+CK_OBJECT_HANDLE find_object_by_label(
+    CK_SLOT_ID slot_id,
+    const char *pLabel,
+    size_t label_len,
+    CK_LONG *plOptigaOid
+) {
     uint16_t obj;
+    if (pLabel == NULL) {
+        return CK_INVALID_HANDLE;
+    }
+    label_len = strnlen(pLabel, label_len);
     for (obj = 1; obj < MAX_NUM_OBJECTS; obj++) {
-        if (strncasecmp(pLabel, (char *)optiga_objects_list[obj].text_label, MAX_LABEL_LENGTH) == 0
+        if (label_len == strlen((char *)optiga_objects_list[obj].text_label)
+            && strncasecmp(pLabel, (char *)optiga_objects_list[obj].text_label, label_len) == 0
             && optiga_objects_list[obj].slot_id == slot_id) {
             if (plOptigaOid != NULL) {
                 *plOptigaOid = optiga_objects_list[obj].physical_oid;
@@ -992,7 +1021,8 @@ CK_OBJECT_HANDLE find_object_by_label(CK_SLOT_ID slot_id, char *pLabel, CK_LONG 
         }
     }
     PKCS11_PRINT(
-        "ERROR: find_object_by_label: Object Label '%s' not found in Slot %d\r\n",
+        "ERROR: find_object_by_label: Object Label '%.*s' not found in Slot %d\r\n",
+        (int)label_len,
         pLabel,
         (int)slot_id
     );
@@ -1068,10 +1098,10 @@ void get_object_value_cleanup(uint8_t *pucData) {
  * @param[out] ppucData     Pointer to buffer for the data
  * @param[out] pulDataSize  Pointer to data size (in bytes) returned
  *
- * @return CKR_OK if operation was successful.  CKR_KEY_HANDLE_INVALID if
- * no such object handle was found, CKR_DEVICE_ERROR if memory for
- * buffer could not be allocated, CKR_FUNCTION_FAILED for device driver
- * error.
+ * @return CKR_OK if operation was successful (*ppucData is then non-NULL and
+ * *pulDataSize > 0).  CKR_OBJECT_HANDLE_INVALID if no such object handle
+ * was found, CKR_DEVICE_ERROR if memory for buffer could not be allocated
+ * or the device read failed, CKR_DATA_INVALID if the object is empty.
  **************************************************************************/
 long get_object_value(CK_OBJECT_HANDLE object_handle, uint8_t **ppucData, uint16_t *pulDataSize) {
     optiga_lib_status_t optiga_lib_return = OPTIGA_UTIL_ERROR;
@@ -1080,6 +1110,11 @@ long get_object_value(CK_OBJECT_HANDLE object_handle, uint8_t **ppucData, uint16
 
     *ppucData = NULL;
     *pulDataSize = 0;
+
+    if (object_handle == eInvalidHandle || object_handle > MAX_NUM_OBJECTS) {
+        PKCS11_PRINT("ERROR: %s: invalid object handle %d\r\n", __func__, (int)object_handle);
+        return CKR_OBJECT_HANDLE_INVALID;
+    }
 
     lOptigaOid = optiga_objects_list[object_handle].physical_oid; /* Get Optiga address/oid */
 
@@ -1106,65 +1141,58 @@ long get_object_value(CK_OBJECT_HANDLE object_handle, uint8_t **ppucData, uint16
         OPTIGA_COMMS_FULL_PROTECTION
     );
     if (OPTIGA_LIB_SUCCESS != optiga_lib_return) {
-        PKCS11_PRINT("ERROR: optiga_trustm_read_data (OID: 0x%04X) failed.\r\n", lOptigaOid);
+        PKCS11_PRINT(
+            "ERROR: optiga_trustm_read_data (OID: 0x%04X) failed. Optiga Error %04X\r\n",
+            lOptigaOid,
+            optiga_lib_return
+        );
         get_object_value_cleanup(*ppucData);
         *ppucData = NULL;
         return CKR_DEVICE_ERROR;
     }
     if (*pulDataSize == 0) {
+        PKCS11_PRINT("ERROR: %s: object (OID: 0x%04X) is empty\r\n", __func__, (int)lOptigaOid);
         get_object_value_cleanup(*ppucData);
         *ppucData = NULL;
-        return CKR_OK;
+        return CKR_DATA_INVALID;
     }
     return CKR_OK;
 }
-/*-------------------------------------------------------------------------------
-    Decodes ASN.1 BER TLV tag's length.
-    Input: 
-        buf  pointer to the tag
-        i    pointer to the index containing offset in tags array
-    Output: 
-        Upon exit index points to TLV data
-    Returns tag's length. 
-  -------------------------------------------------------------------------------*/
-int GetBERlen(uint8_t *buf, int *i) {
-    uint8_t b;
-    switch (buf[++(*i)]) {
-        case 0x81:
-            (*i)++;
-            return (int)buf[(*i)++];
-        case 0x82:
-            (*i)++;
-            b = buf[(*i)++];
-            return (int)(b * 256 + buf[(*i)++]);
-        default:
-            return (int)buf[(*i)++];
-    }
-    return 0;
-}
+static int der_read_length(const uint8_t *der, int der_len, int *i);
 /*-------------------------------------------------------------------------------
     Search TLV data in data array (search one level only). 
     Input: 
-        parray  pointer to the tag
-        tag     tag to search
+        parray     pointer to the outer (constructed) tag
+        array_len  number of valid bytes in parray
+        tag        tag to search
     Output: 
-        plen    pointer to the integer where the length of found TLV will be returned
-    Returns pointer to the found TLV
+        plen    pointer to the integer where the number of bytes from the found
+                tag up to the end of the outer TLV will be returned
+    Returns pointer to the found TLV, or NULL if not found or malformed
  -------------------------------------------------------------------------------*/
-uint8_t *Find_TLV_Tag(uint8_t *parray, uint8_t tag, int *plen) {
-    int ind = 0, arraylen;
-    if (parray == NULL)
-        return NULL;
+uint8_t *Find_TLV_Tag(uint8_t *parray, int array_len, uint8_t tag, int *plen) {
+    int ind = 1, end, sub_len;
+
     if (plen != NULL)
         *plen = 0;
-    arraylen = GetBERlen(parray, &ind) + ind;  // Get ASN.1 encoded length of the found object
-    for (ind = 0; ind < arraylen; ind++) {
+    if (parray == NULL || array_len < 2)
+        return NULL;
+    sub_len = der_read_length(parray, array_len, &ind);
+    if (sub_len < 0)
+        return NULL;
+    end = ind + sub_len;
+    while (ind < end) {
         if (parray[ind] == tag) {  // Compare with tag we are looking for
             if (plen != NULL) {
-                *plen = arraylen - ind;
+                *plen = end - ind;
             }
             return parray + ind;  // Return pointer to the Tag
         }
+        ind++;  // Skip the tag byte
+        sub_len = der_read_length(parray, end, &ind);
+        if (sub_len < 0)
+            return NULL;
+        ind += sub_len;
     }
     return NULL;
 }
@@ -1177,148 +1205,96 @@ uint8_t *Find_TLV_Tag(uint8_t *parray, uint8_t tag, int *plen) {
         pubkey_length   length of the pubkey including the bit string header
     Returns position of the BIT String tag 0x03 in the array
  -------------------------------------------------------------------------------*/
-int find_public_key_in_der(uint8_t *der, int *pubkey_length) {
-    int i = 0, bit_string_pos;
-    //Verify that the DER starts with a SEQUENCE (0x30)
-    if (der[i++] == 0x30) {
-        //Decode the SEQUENCE length
-        int total_length = 0;
-        if (der[i] & 0x80) {  // Multi-byte length
-            int length_bytes = der[i++] & 0x7F;
-            if (length_bytes > sizeof(int)) {
-                PKCS11_PRINT("Error: Length field too large.\n");
-                return 0;
-            }
-            for (int j = 0; j < length_bytes; j++) {
-                total_length = (total_length << 8) | der[i++];
-            }
-        } else {  // Single-byte length
-            total_length = der[i++];
-        }
+/* Decode a DER length at der[*i]; advances *i past it. Returns -1 if malformed or out of bounds. */
+static int der_read_length(const uint8_t *der, int der_len, int *i) {
+    int length = 0;
+    int length_bytes;
 
-        //Verify the algorithm identifier SEQUENCE (0x30)
-        if (der[i++] != 0x30) {
-            PKCS11_PRINT("Error: Missing algorithm identifier sequence.\n");
-            return 0;
-        }
-
-        //Decode the algorithm identifier length
-        int alg_length = 0;
-        if (der[i] & 0x80) {  // Multi-byte length
-            int length_bytes = der[i++] & 0x7F;
-            if (length_bytes > sizeof(int)) {
-                PKCS11_PRINT("Error: Algorithm identifier length too large.\n");
-                return 0;
-            }
-            for (int j = 0; j < length_bytes; j++) {
-                alg_length = (alg_length << 8) | der[i++];
-            }
-        } else {  // Single-byte length
-            alg_length = der[i++];
-        }
-
-        //Skip the content of the algorithm identifier
-        i += alg_length;
-
-        //Check for the BIT STRING (0x03)
-        if (der[i++] != 0x03) {
-            PKCS11_PRINT("Error: Missing BIT STRING.\n");
-            return 0;
-        }
-        bit_string_pos = i - 1;
-        //Decode the BIT STRING length
-        int bit_string_length = 0;
-        if (der[i] & 0x80) {  // Multi-byte length
-            int length_bytes = der[i++] & 0x7F;
-            if (length_bytes > sizeof(int)) {
-                PKCS11_PRINT("Error: BIT STRING length too large.\n");
-                return 0;
-            }
-            for (int j = 0; j < length_bytes; j++) {
-                bit_string_length = (bit_string_length << 8) | der[i++];
-            }
-            *pubkey_length = bit_string_length + 2 + length_bytes;
-        } else {  // Single-byte length
-            bit_string_length = der[i++];
-            *pubkey_length = bit_string_length + 2;
-        }
-
-        return bit_string_pos;
+    if (*i >= der_len) {
+        return -1;
     }
+    if ((der[*i] & 0x80) == 0) {
+        length = der[(*i)++];
+    } else {
+        length_bytes = der[(*i)++] & 0x7F;
+        if (length_bytes == 0 || length_bytes > 2 || *i + length_bytes > der_len) {
+            return -1;
+        }
+        while (length_bytes-- > 0) {
+            length = (length << 8) | der[(*i)++];
+        }
+    }
+    return (length > der_len - *i) ? -1 : length;
+}
 
-    return 0;
+/* Walk a SubjectPublicKeyInfo up to the BIT STRING tag. Returns tag position or -1. */
+static int der_find_spki_bit_string(const uint8_t *der, int der_len) {
+    int i = 0;
+    int alg_length;
+
+    if (der == NULL || der_len < 2 || der[i++] != 0x30 || der_read_length(der, der_len, &i) < 0) {
+        PKCS11_PRINT("Error: Not a valid DER sequence.\n");
+        return -1;
+    }
+    if (i >= der_len || der[i++] != 0x30) {
+        PKCS11_PRINT("Error: Missing algorithm identifier sequence.\n");
+        return -1;
+    }
+    alg_length = der_read_length(der, der_len, &i);
+    if (alg_length < 0) {
+        PKCS11_PRINT("Error: Algorithm identifier length invalid.\n");
+        return -1;
+    }
+    i += alg_length;
+    if (i >= der_len || der[i] != 0x03) {
+        PKCS11_PRINT("Error: Missing BIT STRING.\n");
+        return -1;
+    }
+    return i;
+}
+
+/*-------------------------------------------------------------------------------
+    Search DER TLV data array, find BIT String tag and return the position 
+    of the tag and the total length
+    Input: 
+        der     		input data in the der format
+        der_len         length of the der buffer
+    Output: 
+        pubkey_length   length of the pubkey including the bit string header
+    Returns position of the BIT String tag 0x03 in the array, or -1 on error
+ -------------------------------------------------------------------------------*/
+int find_public_key_in_der(const uint8_t *der, int der_len, int *pubkey_length) {
+    int bit_string_pos = der_find_spki_bit_string(der, der_len);
+    int i = bit_string_pos + 1;
+    int bit_string_length;
+
+    if (bit_string_pos < 0) {
+        return -1;
+    }
+    bit_string_length = der_read_length(der, der_len, &i);
+    if (bit_string_length < 0) {
+        PKCS11_PRINT("Error: BIT STRING length invalid.\n");
+        return -1;
+    }
+    *pubkey_length = (i - bit_string_pos) + bit_string_length;
+    return bit_string_pos;
 }
 
 /*-------------------------------------------------------------------------------
     Extract the EC Point from the DER data array
  -------------------------------------------------------------------------------*/
-uint8_t *extract_ECPoint_from_der(uint8_t *der, int *plen) {
-    int i = 0;
+uint8_t *extract_ECPoint_from_der(uint8_t *der, int der_len, int *plen) {
+    int i = der_find_spki_bit_string(der, der_len);
+    int bit_string_length;
 
-    //Verify that the DER starts with a SEQUENCE (0x30)
-    if (der[i++] != 0x30) {
-        PKCS11_PRINT("Error: Not a valid DER sequence.\n");
+    if (i < 0) {
         return NULL;
     }
-
-    //Decode the SEQUENCE length
-    int total_length = 0;
-    if (der[i] & 0x80) {  // Multi-byte length
-        int length_bytes = der[i++] & 0x7F;
-        if (length_bytes > sizeof(int)) {
-            PKCS11_PRINT("Error: Length field too large.\n");
-            return NULL;
-        }
-        for (int j = 0; j < length_bytes; j++) {
-            total_length = (total_length << 8) | der[i++];
-        }
-    } else {  // Single-byte length
-        total_length = der[i++];
-    }
-
-    //Verify the algorithm identifier SEQUENCE (0x30)
-    if (der[i++] != 0x30) {
-        PKCS11_PRINT("Error: Missing algorithm identifier sequence.\n");
+    i++;
+    bit_string_length = der_read_length(der, der_len, &i);
+    if (bit_string_length < 2) {
+        PKCS11_PRINT("Error: BIT STRING length invalid.\n");
         return NULL;
-    }
-
-    //Decode the algorithm identifier length
-    int alg_length = 0;
-    if (der[i] & 0x80) {  // Multi-byte length
-        int length_bytes = der[i++] & 0x7F;
-        if (length_bytes > sizeof(int)) {
-            PKCS11_PRINT("Error: Algorithm identifier length too large.\n");
-            return NULL;
-        }
-        for (int j = 0; j < length_bytes; j++) {
-            alg_length = (alg_length << 8) | der[i++];
-        }
-    } else {  // Single-byte length
-        alg_length = der[i++];
-    }
-
-    //Skip the content of the algorithm identifier
-    i += alg_length;
-
-    //Check for the BIT STRING (0x03)
-    if (der[i++] != 0x03) {
-        PKCS11_PRINT("Error: Missing BIT STRING.\n");
-        return NULL;
-    }
-
-    //Decode the BIT STRING length
-    int bit_string_length = 0;
-    if (der[i] & 0x80) {  // Multi-byte length
-        int length_bytes = der[i++] & 0x7F;
-        if (length_bytes > sizeof(int)) {
-            PKCS11_PRINT("Error: BIT STRING length too large.\n");
-            return NULL;
-        }
-        for (int j = 0; j < length_bytes; j++) {
-            bit_string_length = (bit_string_length << 8) | der[i++];
-        }
-    } else {  // Single-byte length
-        bit_string_length = der[i++];
     }
 
     //Skip the unused bits byte (should be 0x00)
@@ -1333,7 +1309,7 @@ uint8_t *extract_ECPoint_from_der(uint8_t *der, int *plen) {
         return NULL;
     }
 
-    *plen = bit_string_length - 1;  // Length of the EC point (excluding the 0x04 prefix)
+    *plen = bit_string_length - 1;  // Length of the EC point (including the 0x04 prefix)
 
     return der + i;
 }
@@ -1362,8 +1338,15 @@ p_pkcs11_session_t new_session_pointer() {
  * @brief Maps an opaque caller session handle into its internal state structure.
  *************************************************************************/
 p_pkcs11_session_t get_session_pointer(CK_SESSION_HANDLE xSession) {
-    return (p_pkcs11_session_t
-    )xSession; /*lint !e923 Allow casting integer type to pointer for handle. */
+    int i;
+    p_pkcs11_session_t session = (p_pkcs11_session_t)xSession;
+
+    for (i = 0; i < MAX_SESSIONS; i++) {
+        if (pxSessions[i] == session) {
+            return session;
+        }
+    }
+    return NULL;
 }
 /*************************************************************************
  * @brief Finds and deallocates session(s) structure
@@ -1398,9 +1381,9 @@ static CK_FUNCTION_LIST prvP11FunctionList = {
     NULL, /*C_SetPIN*/
     C_OpenSession,
     C_CloseSession,
-    NULL, /*C_CloseAllSessions, - implemented, but not supported by OpenSC pkcs11-spy based on PKCS#11 ver.2.11 */
-    C_GetSessionInfo, /*C_GetSessionInfo*/
-    NULL, /*C_GetOperationState*/
+    C_CloseAllSessions,
+    C_GetSessionInfo,
+    C_GetOperationState,
     NULL, /*C_SetOperationState*/
     C_Login,
     C_Logout,
@@ -1651,8 +1634,8 @@ CK_RV optiga_trustm_initialize(void) {
     pal_status_t pal_status;
     uint16_t dOptigaOID;
     static uint8_t host_pair_done = 1;
-    pal_os_lock_acquire(&optiga_mutex);
     PKCS11_DEBUG("TRACE: Enter optiga_trustm_initialize\r\n");
+    //pal_os_lock_acquire(&optiga_mutex);
     do {
         if ((pal_status = pal_gpio_init(&optiga_reset_0)) != PAL_STATUS_SUCCESS) {
             PKCS11_PRINT(
@@ -1809,7 +1792,7 @@ CK_RV optiga_trustm_deinitialize(void) {
         PKCS11_PRINT("ERROR: optiga_trustm_deinitialize: pal_gpio_init(VDD) failed\r\n");
         xResult = CKR_FUNCTION_FAILED;
     }
-    pal_os_lock_release(&optiga_mutex);
+    //pal_os_lock_release(&optiga_mutex);
     PKCS11_DEBUG("TRACE: Exit optiga_trustm_deinitialize. Result: 0x%04X\r\n", (int)xResult);
     return xResult;
 }
@@ -1946,12 +1929,21 @@ upload_certificate(long lOptigaOid, uint8_t *pucData, uint32_t ulDataSize) {
  Public keys on OPTIGA Trust are stored in DER format. Add header including:
     OID 1.2.840.10045.2.1 = EC Public Key 
     EC algorithm OID: prime256v1 (1.2.840.10045.3.1.7)
+ Then wrap the raw data point around the BIT string
  **************************************************************************/
 #define CONCATENATE_DER(header, ec_param) \
     len = sizeof(header); \
     memcpy(pxBuffer, header, len); \
     memcpy(pxBuffer + len, ec_param, sizeof(ec_param)); \
     len += sizeof(ec_param); \
+    if (uTagsLength > 0 && pxTags[0] == 0x04) { \
+        pxBuffer[len++] = 0x03; \
+        if (uTagsLength + 1 >= 0x80) { \
+            pxBuffer[len++] = 0x81; \
+        } \
+        pxBuffer[len++] = (uint8_t)(uTagsLength + 1); \
+        pxBuffer[len++] = 0x00; \
+    } \
     memcpy(pxBuffer + len, pxTags, uTagsLength); \
     len += uTagsLength;
 
@@ -1961,7 +1953,7 @@ static uint16_t append_public_key_der_tags(
     uint16_t uTagsLength,
     uint8_t *pxBuffer
 ) {
-    uint16_t len;
+    uint16_t len = 0;
 
     switch (key_alg) {
         case OPTIGA_ECC_CURVE_NIST_P_256:
@@ -2016,6 +2008,10 @@ upload_public_key(long lOptigaOid, uint16_t key_alg, uint8_t *pucData, uint32_t 
 #endif
         if (key_alg == OPTIGA_RSA_KEY_1024_BIT_EXPONENTIAL) {
             pucPubKeyDer = malloc(sizeof(rsaheader1024) + ulDataSize + sizeof(exponent_value));
+            if (pucPubKeyDer == NULL) {
+                PKCS11_PRINT("ERROR: %s: memory allocation error\r\n", __func__);
+                return OPTIGA_UTIL_ERROR;
+            }
             memcpy(pucPubKeyDer, rsaheader1024, sizeof(rsaheader1024));
             memcpy(pucPubKeyDer + sizeof(rsaheader1024), pucData, ulDataSize);
             memcpy(
@@ -2026,6 +2022,10 @@ upload_public_key(long lOptigaOid, uint16_t key_alg, uint8_t *pucData, uint32_t 
             ulDataSize = sizeof(rsaheader1024) + ulDataSize + sizeof(exponent_value);
         } else if (key_alg == OPTIGA_RSA_KEY_2048_BIT_EXPONENTIAL) {
             pucPubKeyDer = malloc(sizeof(rsaheader2048) + ulDataSize + sizeof(exponent_value));
+            if (pucPubKeyDer == NULL) {
+                PKCS11_PRINT("ERROR: %s: memory allocation error\r\n", __func__);
+                return OPTIGA_UTIL_ERROR;
+            }
             memcpy(pucPubKeyDer, rsaheader2048, sizeof(rsaheader2048));
             memcpy(pucPubKeyDer + sizeof(rsaheader2048), pucData, ulDataSize);
             memcpy(
@@ -2036,11 +2036,16 @@ upload_public_key(long lOptigaOid, uint16_t key_alg, uint8_t *pucData, uint32_t 
             ulDataSize = sizeof(rsaheader2048) + ulDataSize + sizeof(exponent_value);
         } else {
             pucPubKeyDer = malloc(ulDataSize + sizeof(ec_param_p521) + 30);
+            if (pucPubKeyDer == NULL) {
+                PKCS11_PRINT("ERROR: %s: memory allocation error\r\n", __func__);
+                return OPTIGA_UTIL_ERROR;
+            }
             ulDataSize = append_public_key_der_tags(key_alg, pucData, ulDataSize, pucPubKeyDer);
-        }
-        if (pucPubKeyDer == NULL) {
-            PKCS11_PRINT("ERROR: %s: memory allocation error\r\n", __func__);
-            return OPTIGA_UTIL_ERROR;
+            if (ulDataSize == 0) {
+                PKCS11_PRINT("ERROR: %s: Unsupported key algorithm 0x%X\r\n", __func__, key_alg);
+                free(pucPubKeyDer);
+                return OPTIGA_UTIL_ERROR;
+            }
         }
         HEXDUMP("ASN1 DER: ", pucPubKeyDer, ulDataSize);
 
@@ -2231,6 +2236,7 @@ CK_ULONG check_signature_scheme_get_signature_size(
     CK_ULONG lSignatureSize = 0;
     uint8_t metadata[64];
     uint8_t *pAlg;
+    int iAlgLen;
     optiga_lib_status_t optiga_lib_return;
     if (pub_key_handle != 0 && priv_key_handle == 0)
         priv_key_handle =
@@ -2258,9 +2264,17 @@ CK_ULONG check_signature_scheme_get_signature_size(
                 }
                 pAlg = Find_TLV_Tag(
                     metadata,
+                    sizeof(metadata),
                     0xE0,
-                    NULL
+                    &iAlgLen
                 );  // Get Tag E0 value (one byte) = key algorithm
+                if (pAlg == NULL || iAlgLen < 3) {
+                    PKCS11_PRINT(
+                        "ERROR: check_signature_scheme_get_signature_size: key algorithm tag missing in metadata (OID: 0x%04X)\r\n",
+                        optiga_objects_list[priv_key_handle].physical_oid
+                    );
+                    return 0;
+                }
                 pxSession->key_alg_id = pAlg[2];
                 optiga_objects_list[priv_key_handle].obj_size_key_alg =
                     pxSession->key_alg_id;  // Cache the alg id
@@ -2291,7 +2305,11 @@ CK_ULONG check_signature_scheme_get_signature_size(
 }
 /**************************************************************************/
 CK_BBOOL check_bool_attribute(CK_ATTRIBUTE *pxAttribute, char *strTemplate, char *strAttr) {
-    CK_BBOOL xBool;
+    CK_BBOOL xBool = CK_FALSE;
+    if (pxAttribute->pValue == NULL || pxAttribute->ulValueLen < sizeof(CK_BBOOL)) {
+        PKCS11_PRINT("WARNING: %s: %s: empty value\r\n", strTemplate, strAttr);
+        return CK_FALSE;
+    }
     memcpy(&xBool, pxAttribute->pValue, sizeof(CK_BBOOL));
     PKCS11_DEBUG("TRACE: %s: %s: %d\r\n", strTemplate, strAttr, xBool);
     return xBool;
@@ -2397,7 +2415,11 @@ CK_RV verify_certificate_template(
             case (CKA_LABEL):
                 if (xAttribute.ulValueLen < MAX_LABEL_LENGTH && xAttribute.ulValueLen != 0) {
                     *ppxLabel = &pxTemplate[ulIndex];
-                    PKCS11_DEBUG("TRACE: C_CreateObject: CKA_LABEL: %s\r\n", *ppxLabel);
+                    PKCS11_DEBUG(
+                        "TRACE: C_CreateObject: CKA_LABEL: %.*s\r\n",
+                        (int)xAttribute.ulValueLen,
+                        (char *)xAttribute.pValue
+                    );
                 } else {
                     PKCS11_PRINT(
                         "WARNING: C_CreateObject: Wrong CKA_LABEL size: %d\r\n",
@@ -2408,6 +2430,11 @@ CK_RV verify_certificate_template(
                 break;
 
             case (CKA_CERTIFICATE_TYPE):
+                if (xAttribute.pValue == NULL
+                    || xAttribute.ulValueLen != sizeof(CK_CERTIFICATE_TYPE)) {
+                    xResult = CKR_ATTRIBUTE_VALUE_INVALID;
+                    break;
+                }
                 memcpy(&xCertificateType, xAttribute.pValue, sizeof(CK_CERTIFICATE_TYPE));
                 PKCS11_DEBUG(
                     "TRACE: C_CreateObject: CKA_CERTIFICATE_TYPE: 0x%X\r\n",
@@ -2443,7 +2470,9 @@ CK_KEY_TYPE get_key_type(CK_ATTRIBUTE_PTR pxTemplate, CK_ULONG ulCount) {
         xAttribute = pxTemplate[ulIndex];
 
         if (xAttribute.type == CKA_KEY_TYPE) {
-            memcpy(&xKeyType, xAttribute.pValue, sizeof(CK_KEY_TYPE));
+            if (xAttribute.pValue != NULL && xAttribute.ulValueLen == sizeof(CK_KEY_TYPE)) {
+                memcpy(&xKeyType, xAttribute.pValue, sizeof(CK_KEY_TYPE));
+            }
             break;
         }
     }
@@ -2513,7 +2542,11 @@ CK_RV verify_private_key_template(
                 if (xAttribute.ulValueLen != 0) /* If calling client provides label - use it */
                 {
                     *ppxLabel = &pxTemplate[ulIndex];
-                    PKCS11_DEBUG("TRACE: PrivateKeyTemplate: CKA_LABEL: %s\r\n", *ppxLabel);
+                    PKCS11_DEBUG(
+                        "TRACE: PrivateKeyTemplate: CKA_LABEL: %.*s\r\n",
+                        (int)xAttribute.ulValueLen,
+                        (char *)xAttribute.pValue
+                    );
                 } else {
                     PKCS11_PRINT("WARNING: PrivateKeyTemplate: CKA_LABEL is empty\r\n");
                 }
@@ -2531,7 +2564,10 @@ CK_RV verify_private_key_template(
             } break;
             /*- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
             case (CKA_KEY_TYPE): {
-                memcpy(&xKeyType, xAttribute.pValue, sizeof(CK_ULONG));
+                if (xAttribute.pValue == NULL || xAttribute.ulValueLen != sizeof(CK_KEY_TYPE)) {
+                    return CKR_ATTRIBUTE_VALUE_INVALID;
+                }
+                memcpy(&xKeyType, xAttribute.pValue, sizeof(CK_KEY_TYPE));
                 if ((xKeyType != CKK_EC) && (xKeyType != CKK_RSA)) {
                     PKCS11_PRINT(
                         "ERROR: PrivateKeyTemplate: Only EC and RSA key pair generation is supported. \r\n"
@@ -2672,7 +2708,11 @@ CK_RV verify_public_key_template(
                 if (xAttribute.ulValueLen != 0) /* If calling client provides label - use it */
                 {
                     *ppxLabel = &pxTemplate[ulIndex];
-                    PKCS11_DEBUG("TRACE: PublicKeyTemplate: CKA_LABEL: %s\r\n", *ppxLabel);
+                    PKCS11_DEBUG(
+                        "TRACE: PublicKeyTemplate: CKA_LABEL: %.*s\r\n",
+                        (int)xAttribute.ulValueLen,
+                        (char *)xAttribute.pValue
+                    );
                 } else /* If not - use hardcoded label associated with the slot */
                 {
                     PKCS11_PRINT("WARNING: PublicKeyTemplate: CKA_LABEL is empty\r\n");
@@ -2682,6 +2722,9 @@ CK_RV verify_public_key_template(
             } break;
             /*- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
             case (CKA_KEY_TYPE): {
+                if (xAttribute.pValue == NULL || xAttribute.ulValueLen != sizeof(CK_KEY_TYPE)) {
+                    return CKR_ATTRIBUTE_VALUE_INVALID;
+                }
                 memcpy(&xKeyType, xAttribute.pValue, sizeof(CK_KEY_TYPE));
 
                 if ((xKeyType != CKK_EC) && (xKeyType != CKK_RSA)) {
@@ -2694,30 +2737,34 @@ CK_RV verify_public_key_template(
             /*- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
             case (CKA_EC_PARAMS): {
                 xKeyType = CKK_EC;
-                if (0 == memcmp(ec_param_p256, xAttribute.pValue, sizeof(ec_param_p256))) {
+                if (xAttribute.pValue == NULL) {
+                    return CKR_TEMPLATE_INCONSISTENT;
+                }
+                if (xAttribute.ulValueLen == sizeof(ec_param_p256)
+                    && 0 == memcmp(ec_param_p256, xAttribute.pValue, sizeof(ec_param_p256))) {
                     session->key_alg_id =
                         OPTIGA_ECC_CURVE_NIST_P_256;  // session->ec_key_size = 0x44;
                     PKCS11_PRINT("TRACE: PublicKeyTemplate: CKA_EC_PARAMS: ECC NIST P-256\r\n");
                     received_attribute |= EC_PARAMS;
-                } else if (0 == memcmp(ec_param_p384, xAttribute.pValue, sizeof(ec_param_p384))) {
+                } else if (xAttribute.ulValueLen == sizeof(ec_param_p384) && 0 == memcmp(ec_param_p384, xAttribute.pValue, sizeof(ec_param_p384))) {
                     session->key_alg_id =
                         OPTIGA_ECC_CURVE_NIST_P_384;  // session->ec_key_size = 0x64;
                     PKCS11_PRINT("TRACE: PublicKeyTemplate: CKA_EC_PARAMS: ECC NIST P-384\r\n");
                     received_attribute |= EC_PARAMS;
-                } else if (0 == memcmp(ec_param_p521, xAttribute.pValue, sizeof(ec_param_p521))) {
+                } else if (xAttribute.ulValueLen == sizeof(ec_param_p521) && 0 == memcmp(ec_param_p521, xAttribute.pValue, sizeof(ec_param_p521))) {
                     session->key_alg_id =
                         OPTIGA_ECC_CURVE_NIST_P_521;  // session->ec_key_size = 0x89;
                     PKCS11_PRINT("TRACE: PublicKeyTemplate: CKA_EC_PARAMS: ECC NIST P-512\r\n");
                     received_attribute |= EC_PARAMS;
-                } else if (0 == memcmp(ec_param_BP256, xAttribute.pValue, sizeof(ec_param_BP256))) {
+                } else if (xAttribute.ulValueLen == sizeof(ec_param_BP256) && 0 == memcmp(ec_param_BP256, xAttribute.pValue, sizeof(ec_param_BP256))) {
                     session->key_alg_id = OPTIGA_ECC_CURVE_BRAIN_POOL_P_256R1;
                     PKCS11_PRINT("TRACE: PublicKeyTemplate: CKA_EC_PARAMS: ECC BP P-256\r\n");
                     received_attribute |= EC_PARAMS;
-                } else if (0 == memcmp(ec_param_BP384, xAttribute.pValue, sizeof(ec_param_BP384))) {
+                } else if (xAttribute.ulValueLen == sizeof(ec_param_BP384) && 0 == memcmp(ec_param_BP384, xAttribute.pValue, sizeof(ec_param_BP384))) {
                     session->key_alg_id = OPTIGA_ECC_CURVE_BRAIN_POOL_P_384R1;
                     PKCS11_PRINT("TRACE: PublicKeyTemplate: CKA_EC_PARAMS: ECC BP P-384\r\n");
                     received_attribute |= EC_PARAMS;
-                } else if (0 == memcmp(ec_param_BP512, xAttribute.pValue, sizeof(ec_param_BP512))) {
+                } else if (xAttribute.ulValueLen == sizeof(ec_param_BP512) && 0 == memcmp(ec_param_BP512, xAttribute.pValue, sizeof(ec_param_BP512))) {
                     session->key_alg_id = OPTIGA_ECC_CURVE_BRAIN_POOL_P_512R1;
                     PKCS11_PRINT("TRACE: PublicKeyTemplate: CKA_EC_PARAMS: ECC BP P-512\r\n");
                     received_attribute |= EC_PARAMS;
@@ -2732,8 +2779,12 @@ CK_RV verify_public_key_template(
             } break;
             /*- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
             case (CKA_EC_POINT): {
-                if (pxPublicKey == NULL || pulKeySize == 0)  // Ignore if not requested
+                if (pxPublicKey == NULL || pulKeySize == NULL)  // Ignore if not requested
                     break;
+                if (xAttribute.pValue == NULL || xAttribute.ulValueLen < 2) {
+                    xResult = CKR_ATTRIBUTE_VALUE_INVALID;
+                    break;
+                }
                 if (*pulKeySize > (xAttribute.ulValueLen - 2)) {
                     /* The first 2 bytes are for ASN1 type/length encoding. */
                     memcpy(
@@ -2779,6 +2830,9 @@ CK_RV verify_public_key_template(
             /*- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
             case (CKA_MODULUS_BITS): {
                 xKeyType = CKK_RSA;
+                if (xAttribute.pValue == NULL || xAttribute.ulValueLen != sizeof(CK_ULONG)) {
+                    return CKR_ATTRIBUTE_VALUE_INVALID;
+                }
                 memcpy(&modulus_bits, xAttribute.pValue, sizeof(CK_ULONG));
                 PKCS11_DEBUG(
                     "TRACE: PublicKeyTemplate: CKA_MODULUS_BITS: %d\r\n",
@@ -2803,7 +2857,8 @@ CK_RV verify_public_key_template(
                     xAttribute.pValue,
                     xAttribute.ulValueLen
                 );
-                if (0 != memcmp(exp_bits, xAttribute.pValue, sizeof(exp_bits))) {
+                if (xAttribute.pValue == NULL || xAttribute.ulValueLen != sizeof(exp_bits)
+                    || 0 != memcmp(exp_bits, xAttribute.pValue, sizeof(exp_bits))) {
                     PKCS11_PRINT(
                         "ERROR: PublicKeyTemplate: CKA_PUBLIC_EXPONENT in input template inconsistent\r\n"
                     );
@@ -2871,6 +2926,9 @@ CK_RV get_object_class(CK_ATTRIBUTE_PTR pxTemplate, CK_ULONG ulCount, CK_OBJECT_
         CK_ATTRIBUTE xAttribute = pxTemplate[ulIndex];
 
         if (xAttribute.type == CKA_CLASS) {
+            if (xAttribute.pValue == NULL || xAttribute.ulValueLen != sizeof(CK_OBJECT_CLASS)) {
+                return CKR_ATTRIBUTE_VALUE_INVALID;
+            }
             memcpy(pxClass, xAttribute.pValue, sizeof(CK_OBJECT_CLASS));
             xResult = CKR_OK;
             break;
@@ -2915,13 +2973,17 @@ CK_DEFINE_FUNCTION(CK_RV, C_CreateObject)
                 );
                 if (xResult == CKR_OK) {
                     if (pxLabel
-                        == NULL) /* Client doesn't provide LABEL - use hardcode Optiga public key OID for a specified slot */
+                        == NULL) /* Client doesn't provide LABEL - use hardcode Optiga certificate OID for a specified slot */
                     {
                         xPalHandle = supported_slots_mechanisms_list[pxSession->slot_id]
                                          .logical_object_handle[0];  // Certificate object
                     } else {
-                        xPalHandle =
-                            find_object_by_label(pxSession->slot_id, pxLabel->pValue, NULL);
+                        xPalHandle = find_object_by_label(
+                            pxSession->slot_id,
+                            pxLabel->pValue,
+                            pxLabel->ulValueLen,
+                            NULL
+                        );
                         if (xPalHandle == CK_INVALID_HANDLE) {
                             return CKR_OBJECT_HANDLE_INVALID;
                         }
@@ -2980,13 +3042,24 @@ CK_DEFINE_FUNCTION(CK_RV, C_CreateObject)
                     return CKR_TEMPLATE_INCONSISTENT;
                 }
                 if (xResult == CKR_OK) {
-                    xPalHandle = find_object_by_label(pxSession->slot_id, pxLabel->pValue, NULL);
+                    if (pxLabel
+                        == NULL) { /* Client doesn't provide LABEL - use hardcode Optiga public key OID for a specified slot */
+                        xPalHandle = supported_slots_mechanisms_list[pxSession->slot_id]
+                                         .logical_object_handle[2];  // Public key object
+                    } else {
+                        xPalHandle = find_object_by_label(
+                            pxSession->slot_id,
+                            pxLabel->pValue,
+                            pxLabel->ulValueLen,
+                            NULL
+                        );
+                    }
                     if (xPalHandle == CK_INVALID_HANDLE)
                         return CKR_OBJECT_HANDLE_INVALID;
 
                     if (upload_public_key(
-                            pxSession->key_alg_id,
                             optiga_objects_list[xPalHandle].physical_oid,
+                            pxSession->key_alg_id,
                             pxPublicKey,
                             ulKeySize
                         )
@@ -3026,7 +3099,7 @@ CK_DEFINE_FUNCTION(CK_RV, C_Initialize)(CK_VOID_PTR pvInitArgs) {
 
     CK_RV xResult = CKR_OK;
     LOGOPEN
-    PKCS11_DEBUG("TRACE: C_Initialize\r\n");
+    PKCS11_DEBUG("TRACE[%d]: Enter %s\r\n", getpid(), __func__);
     PKCS11_DEBUG(
         "%s %s PKCS#11 library ver.%d.%d\r\n",
         LIBRARY_MANUFACTURER,
@@ -3039,12 +3112,12 @@ CK_DEFINE_FUNCTION(CK_RV, C_Initialize)(CK_VOID_PTR pvInitArgs) {
     //        CRYPTO_ConfigureHeap();
 
     if (pkcs11_context.is_initialized != CK_TRUE) {
+        Semaphore_Initialize();
         memset(
             &pkcs11_context,
             0,
             sizeof(pkcs11_context)
         );  // Clean up all context including .is_initialized flag
-        Semaphore_Initialize();
         /*
          *   Reset OPTIGA(TM) Trust M and open an application on it
          */
@@ -3058,7 +3131,8 @@ CK_DEFINE_FUNCTION(CK_RV, C_Initialize)(CK_VOID_PTR pvInitArgs) {
             Semaphore_Shutdown();
         }
     } else {
-        xResult = CKR_CRYPTOKI_ALREADY_INITIALIZED;
+        //xResult = CKR_CRYPTOKI_ALREADY_INITIALIZED;
+        xResult = CKR_OK;
     }
     return xResult;
 }
@@ -3067,8 +3141,8 @@ CK_DEFINE_FUNCTION(CK_RV, C_Initialize)(CK_VOID_PTR pvInitArgs) {
  **************************************************************************/
 CK_DEFINE_FUNCTION(CK_RV, C_Finalize)(CK_VOID_PTR pvReserved) {
     PKCS11_MODULE_INITIALIZED
-    PKCS11_DEBUG("TRACE: Enter %s\r\n", __func__);
 
+    PKCS11_DEBUG("TRACE[%d]: Enter %s\r\n", getpid(), __func__);
     if (NULL != pvReserved) {
         xResult = CKR_ARGUMENTS_BAD;
     } else {
@@ -3127,8 +3201,8 @@ CK_DEFINE_FUNCTION(CK_RV, C_GetFunctionList)(CK_FUNCTION_LIST_PTR_PTR ppxFunctio
     CK_RV xResult = CKR_OK;
 
     LOGOPEN
-    PKCS11_DEBUG("TRACE: %s\r\n", __func__);
 
+    PKCS11_DEBUG("TRACE[%d]: Enter %s\r\n", getpid(), __func__);
     if (NULL == ppxFunctionList) {
         xResult = CKR_ARGUMENTS_BAD;
     } else {
@@ -3157,13 +3231,12 @@ CK_DEFINE_FUNCTION(CK_RV, C_GetSlotList)
     } else if (NULL == pxSlotList) {
         *pulCount = PKCS11_MAX_SLOTS;
     } else {
-        if (0u == *pulCount) {
-            PKCS11_PRINT("ERROR: C_GetSlotList: Reserved output buffer has zero size\r\n");
+        if (*pulCount < PKCS11_MAX_SLOTS) {
+            *pulCount = PKCS11_MAX_SLOTS;
+            PKCS11_PRINT("ERROR: C_GetSlotList: Reserved output buffer is too small\r\n");
             return CKR_BUFFER_TOO_SMALL;
         } else {
-            if (*pulCount > PKCS11_MAX_SLOTS) {
-                *pulCount = PKCS11_MAX_SLOTS;
-            }
+            *pulCount = PKCS11_MAX_SLOTS;
             for (; ulSlot < *pulCount; ulSlot++) {
                 pxSlotList[ulSlot] = supported_slots_mechanisms_list[ulSlot].slot_id;
             }
@@ -3180,6 +3253,9 @@ CK_DEFINE_FUNCTION(CK_RV, C_GetSlotList)
 CK_DEFINE_FUNCTION(CK_RV, C_GetSlotInfo)(CK_SLOT_ID slotID, CK_SLOT_INFO_PTR pInfo) {
     PKCS11_MODULE_INITIALIZED
 
+    if (slotID >= PKCS11_MAX_SLOTS) {
+        return CKR_SLOT_ID_INVALID;
+    }
     if (pInfo == NULL)
         return CKR_ARGUMENTS_BAD;
 
@@ -3307,13 +3383,12 @@ CK_RV C_GetMechanismList(
     if (NULL == pMechanismList) {
         *pulCount = supported_slots_mechanisms_list[slotID].mechanisms_number;
     } else {
-        if (0u == *pulCount) {
-            PKCS11_PRINT("ERROR: C_GetMechanismList: Reserved output buffer has zero size\r\n");
+        if (*pulCount < supported_slots_mechanisms_list[slotID].mechanisms_number) {
+            *pulCount = supported_slots_mechanisms_list[slotID].mechanisms_number;
+            PKCS11_PRINT("ERROR: C_GetMechanismList: Reserved output buffer is too small\r\n");
             return CKR_BUFFER_TOO_SMALL;
         } else {
-            if (*pulCount > supported_slots_mechanisms_list[slotID].mechanisms_number) {
-                *pulCount = supported_slots_mechanisms_list[slotID].mechanisms_number;
-            }
+            *pulCount = supported_slots_mechanisms_list[slotID].mechanisms_number;
             for (; ulMech < *pulCount; ulMech++) {
                 pMechanismList[ulMech] =
                     supported_slots_mechanisms_list[slotID].mechanisms_list[ulMech].xType;
@@ -3341,6 +3416,9 @@ CK_DEFINE_FUNCTION(CK_RV, C_GetMechanismInfo)
 
     if (slotID >= PKCS11_MAX_SLOTS) {
         return CKR_SLOT_ID_INVALID;
+    }
+    if (pInfo == NULL) {
+        return CKR_ARGUMENTS_BAD;
     }
     /* Look for the requested mechanism in the above table. */
     for (; ulMech < supported_slots_mechanisms_list[slotID].mechanisms_number; ulMech++) {
@@ -3392,6 +3470,9 @@ CK_DEFINE_FUNCTION(CK_RV, C_OpenSession)
 
     (void)(pvApplication);
     (void)(xNotify);
+    if (xSlotID >= PKCS11_MAX_SLOTS) {
+        return CKR_SLOT_ID_INVALID;
+    }
     /* Check that the PKCS #11 module is initialized. */
     if (pkcs11_context.is_initialized != CK_TRUE) {
         xResult = CKR_CRYPTOKI_NOT_INITIALIZED;
@@ -3436,8 +3517,14 @@ CK_DEFINE_FUNCTION(CK_RV, C_OpenSession)
         pxSessionObj->operation_in_progress = pkcs11NO_OPERATION;
     }
     if ((NULL != pxSessionObj) && (CKR_OK != xResult)) {
-        free(pxSessionObj);
+        free_session_pointer((CK_SESSION_HANDLE)pxSessionObj);
     }
+    PKCS11_DEBUG(
+        "TRACE[%d]: Enter %s. Session: 0x%X\r\n",
+        getpid(),
+        __func__,
+        (pxSession != NULL) ? *pxSession : 0
+    );
     return xResult;
 }
 CK_DEFINE_FUNCTION(CK_RV, C_GetSessionInfo)
@@ -3478,11 +3565,56 @@ CK_DEFINE_FUNCTION(CK_RV, C_CloseSession)(CK_SESSION_HANDLE xSession) {
     return xResult;
 }
 /**************************************************************************
- * @brief Terminate all sessions and release resources.
+ * @brief Return operation state.
  **************************************************************************/
-CK_DEFINE_FUNCTION(CK_RV, C_CloseAllSession)(CK_SESSION_HANDLE xSession) {
+CK_DEFINE_FUNCTION(CK_RV, C_GetOperationState)
+(CK_SESSION_HANDLE xSession, CK_BYTE_PTR pOperationState, CK_ULONG_PTR pulOperationStateLen) {
     PKCS11_MODULE_INITIALIZED_AND_SESSION_VALID(xSession);
-    free_session_pointer((CK_SESSION_HANDLE)NULL);
+    return CKR_FUNCTION_NOT_SUPPORTED;
+/*     if (pulOperationStateLen == NULL)
+    {
+        return CKR_ARGUMENTS_BAD;
+    }
+
+    p_pkcs11_session_t pxSession = get_session_pointer(xSession);
+    if (pxSession == NULL)
+    {
+        return CKR_SESSION_HANDLE_INVALID;
+    }
+
+    // Check if the buffer is large enough
+    if (pOperationState == NULL)
+    {
+        *pulOperationStateLen = pxSession->operationStateLen;
+        return CKR_OK;
+    }
+    else if (*pulOperationStateLen < pxSession->operationStateLen)
+    {
+        *pulOperationStateLen = pxSession->operationStateLen;
+        return CKR_BUFFER_TOO_SMALL;
+    }
+
+    // Copy the operation state to the provided buffer
+    memcpy(pOperationState, pxSession->operationState, pxSession->operationStateLen);
+    *pulOperationStateLen = pxSession->operationStateLen;
+
+    return CKR_OK;
+ */}
+/**************************************************************************
+ * @brief Terminate all sessions of a slot and release resources.
+ **************************************************************************/
+CK_DEFINE_FUNCTION(CK_RV, C_CloseAllSessions)(CK_SLOT_ID slotID) {
+    PKCS11_MODULE_INITIALIZED
+    int i;
+
+    if (slotID >= PKCS11_MAX_SLOTS) {
+        return CKR_SLOT_ID_INVALID;
+    }
+    for (i = 0; i < MAX_SESSIONS; i++) {
+        if (pxSessions[i] != NULL && pxSessions[i]->slot_id == slotID) {
+            free_session_pointer((CK_SESSION_HANDLE)pxSessions[i]);
+        }
+    }
     return xResult;
 }
 /**************************************************************************
@@ -3511,6 +3643,10 @@ CK_DEFINE_FUNCTION(CK_RV, C_GetObjectSize)
 (CK_SESSION_HANDLE xSession, CK_OBJECT_HANDLE xObject, CK_ULONG_PTR pulSize) {
     PKCS11_MODULE_INITIALIZED_AND_SESSION_VALID(xSession);
     CK_OBJECT_HANDLE xPalHandle = CK_INVALID_HANDLE;
+
+    if (pulSize == NULL) {
+        return CKR_ARGUMENTS_BAD;
+    }
 
     /* Find object by logical handle */
     xPalHandle = find_object_by_handle(xObject, NULL);
@@ -3545,6 +3681,7 @@ CK_DEFINE_FUNCTION(CK_RV, C_GetAttributeValue)
 (CK_SESSION_HANDLE xSession, CK_OBJECT_HANDLE xObject, CK_ATTRIBUTE_PTR pxTemplate, CK_ULONG ulCount
 ) {
     PKCS11_MODULE_INITIALIZED_AND_SESSION_VALID(xSession);
+    CK_RV xFinalResult = CK_TRUE;
     CK_BBOOL xIsPrivate = CK_TRUE;
     CK_BBOOL xIsLocal = CK_FALSE;
     CK_ULONG iAttrib;
@@ -3622,7 +3759,8 @@ CK_DEFINE_FUNCTION(CK_RV, C_GetAttributeValue)
 
     for (iAttrib = 0; iAttrib < ulCount /*!JC && CKR_OK == xResult */; iAttrib++) {
         pxTemplate[iAttrib].ulValueLen = CK_UNAVAILABLE_INFORMATION;
-
+        get_object_value_cleanup(pxObjectValue);  // Free the object
+        pxObjectValue = NULL;
         switch (pxTemplate[iAttrib].type) {
             /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
             case CKA_CLASS:
@@ -3686,7 +3824,8 @@ CK_DEFINE_FUNCTION(CK_RV, C_GetAttributeValue)
                         (int)xObject,
                         (int)xResult
                     );
-                    goto get_object_exit;
+                    xResult = CKR_ATTRIBUTE_TYPE_INVALID;
+                    break;
                 }
                 xResult = check_and_copy_attribute(
                     xObject,
@@ -3708,6 +3847,10 @@ CK_DEFINE_FUNCTION(CK_RV, C_GetAttributeValue)
                 if (xClass == CKO_PRIVATE_KEY) {
                     // For EC private key pass in the modulus of the respective public key
                     if (optiga_objects_list[xPalHandle].key_type == CKK_EC) {
+                        if (optiga_objects_list[xPalHandle].slot_id == 0x00) {
+                            // Set the handle to 3 (Slot 0 Pub key)
+                            xPalHandle_ECPoint = 0x03;
+                        }
                         if (optiga_objects_list[xPalHandle].slot_id == 0x01) {
                             // Set the handle to 6 (Slot 1 Pub key)
                             xPalHandle_ECPoint = 0x06;
@@ -3740,18 +3883,37 @@ CK_DEFINE_FUNCTION(CK_RV, C_GetAttributeValue)
                         (int)xObject,
                         (int)xResult
                     );
-                    goto get_object_exit;
+                    // An empty object is reported for this attribute only; device errors abort the call
+                    if (CKR_DATA_INVALID != xResult)
+                        xFinalResult = xResult;
+                    break;
                 }
+                // First extract the raw EC point from the SubjectPublicKeyInfo from OPTIGA oid
+                // Then wrap it around with the DER OCTET STRING as per PKCS#11 specs
                 if (pxObjectValue[0] == 0x30)  // DER header tag present in the object data
                 {
                     int ecpoint_len;
-                    uint8_t *ec_point = extract_ECPoint_from_der(pxObjectValue, &ecpoint_len);
+                    uint8_t der_header[3];
+                    uint8_t der_header_len;
+                    uint8_t *ec_point =
+                        extract_ECPoint_from_der(pxObjectValue, ulLength, &ecpoint_len);
                     if (ec_point == NULL) {
                         xResult = CKR_DATA_INVALID;
                         break;
                     }
-                    ulLength = ecpoint_len;
-                    memmove(pxObjectValue, ec_point, ulLength);
+                    /* CKA_EC_POINT is the DER OCTET STRING wrapping of the point, not the bare point */
+                    der_header[0] = 0x04;
+                    if (ecpoint_len < 0x80) {
+                        der_header[1] = (uint8_t)ecpoint_len;
+                        der_header_len = 2;
+                    } else {
+                        der_header[1] = 0x81;
+                        der_header[2] = (uint8_t)ecpoint_len;
+                        der_header_len = 3;
+                    }
+                    memmove(pxObjectValue + der_header_len, ec_point, ecpoint_len);
+                    memcpy(pxObjectValue, der_header, der_header_len);
+                    ulLength = ecpoint_len + der_header_len;
                 } else if (pxObjectValue[0] == 0)
                     ulLength =
                         67;  // Pub key not written (ex., Slot 0 IFX provisioned - default - EC 256 bit - all zero bytes)
@@ -3763,7 +3925,8 @@ CK_DEFINE_FUNCTION(CK_RV, C_GetAttributeValue)
                     (void *)pxObjectValue,
                     ulLength
                 );
-            } break;
+                break;
+            }
             /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
             case CKA_CERTIFICATE_TYPE:
                 xType = CKC_VENDOR_DEFINED;
@@ -3875,6 +4038,68 @@ CK_DEFINE_FUNCTION(CK_RV, C_GetAttributeValue)
                 );
                 break;
             /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+            case CKA_COPYABLE:
+                xResult = check_and_copy_bool_attribute(
+                    xObject,
+                    "CKA_COPYABLE",
+                    pxTemplate,
+                    iAttrib,
+                    CK_FALSE
+                );
+                break;
+            /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+            case CKA_TRUSTED:
+                xResult = check_and_copy_bool_attribute(
+                    xObject,
+                    "CKA_TRUSTED",
+                    pxTemplate,
+                    iAttrib,
+                    CK_FALSE
+                );
+                break;
+            /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+            case CKA_CERTIFICATE_CATEGORY:
+                xType = CK_CERTIFICATE_CATEGORY_UNSPECIFIED;
+                xResult = check_and_copy_attribute(
+                    xObject,
+                    "CKA_CERTIFICATE_CATEGORY",
+                    pxTemplate,
+                    iAttrib,
+                    &xType,
+                    sizeof(CK_CERTIFICATE_TYPE)
+                );
+                break;
+            /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+            case CKA_SUBJECT:
+                xResult = check_and_copy_bool_attribute(
+                    xObject,
+                    "CKA_SUBJECT",
+                    pxTemplate,
+                    iAttrib,
+                    CK_FALSE
+                );
+                break;
+            /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+            case CKA_ISSUER:  // Default empty
+                pxTemplate[iAttrib].ulValueLen = 0;
+                xResult = CKR_OK;
+                break;
+            /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+            case CKA_SERIAL_NUMBER:  // Default empty
+                pxTemplate[iAttrib].ulValueLen = 0;
+                xResult = CKR_OK;
+                break;
+            /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+            case CKA_PUBLIC_KEY_INFO:  // Possible to have by reading the Optiga OID
+                xResult = check_and_copy_bool_attribute(
+                    xObject,
+                    "CKA_ISSUER",
+                    pxTemplate,
+                    iAttrib,
+                    CK_FALSE
+                );
+                break;
+            /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
             case CKA_ENCRYPT:
                 xResult = check_and_copy_bit_attribute(
                     xObject,
@@ -3947,12 +4172,66 @@ CK_DEFINE_FUNCTION(CK_RV, C_GetAttributeValue)
                 break;
             /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
             case CKA_EC_PARAMS:
+                CK_BBOOL isExit = CK_FALSE;
+
+                // Read from Optiga Object metadata to identify the algorithm and save it to the session
+                // If can not find, just exit
+                if (pxSession->key_alg_id == 0
+                    && optiga_objects_list[xPalHandle].key_type == CKK_EC) {
+                    CK_OBJECT_HANDLE xPalPrivate = xPalHandle;
+                    uint8_t metadata[64];
+                    uint8_t *pAlg = NULL;
+                    int iAlgLen;
+                    optiga_lib_status_t optiga_lib_return;
+
+                    // Only the private key object is created with the Algorithm tag so need to read the privkey object
+                    if (xClass == CKO_PUBLIC_KEY) {
+                        xPalPrivate = xPalHandle - 1;
+                    }
+
+                    if (xPalPrivate < MAX_NUM_OBJECTS
+                        && optiga_objects_list[xPalPrivate].object_class == CKO_PRIVATE_KEY) {
+                        if (optiga_objects_list[xPalPrivate].obj_size_key_alg
+                            != 0) {  // The object has a algorithm identifier already
+                            pxSession->key_alg_id =
+                                optiga_objects_list[xPalPrivate].obj_size_key_alg;
+                        } else {
+                            optiga_lib_return = optiga_trustm_read_metadata(
+                                optiga_objects_list[xPalPrivate].physical_oid,
+                                metadata,
+                                sizeof(metadata),
+                                OPTIGA_COMMS_FULL_PROTECTION
+                            );
+                            if (OPTIGA_LIB_SUCCESS != optiga_lib_return) {
+                                PKCS11_PRINT(
+                                    "ERROR: C_GetAttributeValue: Failed to read EC key metadata for OID 0x%04X\r\n",
+                                    optiga_objects_list[xPalPrivate].physical_oid
+                                );
+                                xFinalResult = CKR_DEVICE_ERROR;
+                                isExit = CK_TRUE;
+                                break;
+                            }
+                            // Optiga Tag for algorithm identifier in metadata
+                            pAlg = Find_TLV_Tag(metadata, sizeof(metadata), 0xE0, &iAlgLen);
+                            if (pAlg == NULL || iAlgLen < 3) {
+                                PKCS11_PRINT(
+                                    "ERROR: C_GetAttributeValue: EC key metadata does not contain algorithm tag\r\n"
+                                );
+                                xFinalResult = CKR_ATTRIBUTE_TYPE_INVALID;
+                                isExit = CK_TRUE;
+                                break;
+                            }
+                            pxSession->key_alg_id = pAlg[2];
+                            optiga_objects_list[xPalPrivate].obj_size_key_alg =
+                                pxSession->key_alg_id;
+                        }
+                    }
+                }
                 switch ((int)pxSession->key_alg_id) {
                     case 0:
-                        //!!!JC ToDo: If ECC key length unknown, need to read it from Optiga metadata.
-                        temp_ec_value = ec_param_p256;
-                        pxSession->ec_key_size = 0x44;
-                        ulLength = sizeof(ec_param_p256);
+                        PKCS11_PRINT("ERROR: C_GetAttributeValue: Unknown EC key type\r\n");
+                        xFinalResult = CKR_ATTRIBUTE_TYPE_INVALID;
+                        isExit = CK_TRUE;
                         break;
                     case OPTIGA_ECC_CURVE_NIST_P_256:
                         temp_ec_value = ec_param_p256;
@@ -3965,9 +4244,9 @@ CK_DEFINE_FUNCTION(CK_RV, C_GetAttributeValue)
                         ulLength = sizeof(ec_param_p384);
                         break;
                     case OPTIGA_ECC_CURVE_NIST_P_521:
-                        temp_ec_value = ec_param_p256;
+                        temp_ec_value = ec_param_p521;
                         pxSession->ec_key_size = 0x89;
-                        ulLength = sizeof(ec_param_p256);
+                        ulLength = sizeof(ec_param_p521);
                         break;
                     case OPTIGA_ECC_CURVE_BRAIN_POOL_P_256R1:
                         temp_ec_value = ec_param_BP256;
@@ -3987,8 +4266,13 @@ CK_DEFINE_FUNCTION(CK_RV, C_GetAttributeValue)
                             "ERROR: C_GetAttributeValue: Invalid EC key type: 0x%X\r\n",
                             (int)pxSession->key_alg_id
                         );
-                        goto get_object_exit;
+                        xFinalResult = CKR_ARGUMENTS_BAD;
+                        isExit = CK_TRUE;
+                        break;
                 }
+                if (isExit)
+                    break;
+
                 xResult = check_and_copy_attribute(
                     xObject,
                     "CKA_EC_PARAMS",
@@ -4035,34 +4319,73 @@ CK_DEFINE_FUNCTION(CK_RV, C_GetAttributeValue)
                         (int)xObject,
                         (int)xResult
                     );
-                    goto get_object_exit;
+                    xResult = CKR_DATA_INVALID;
+                    break;
                 }
                 int iModulusLen;
                 int pubKeyLen;
-                int data_index = 0;
+                int data_index;
                 int modulus_length;
+                int rsaPubKeyLen;
 
-                uint8_t *pPubKey = Find_TLV_Tag(pxObjectValue, 0x03, &pubKeyLen);
-
-                if (pPubKey == NULL)
-                    return CKR_DATA_INVALID;
+                // The RSA public key is stored as ASN.1 X509 SubjectPublicKeyInfo -> find BIT STRING
+                data_index = der_find_spki_bit_string(pxObjectValue, ulLength);
+                if (data_index < 0) {
+                    PKCS11_PRINT("ERROR: C_GetAttributeValue: CKA_MODULUS: BIT STRING missing\r\n");
+                    xResult = CKR_DATA_INVALID;
+                    break;
+                }
+                data_index++;  // Skip the BIT STRING tag
+                pubKeyLen = der_read_length(pxObjectValue, ulLength, &data_index);
+                if (pubKeyLen < 2 || pxObjectValue[data_index] != 0x00) {
+                    PKCS11_PRINT("ERROR: C_GetAttributeValue: CKA_MODULUS: invalid BIT STRING\r\n");
+                    xResult = CKR_DATA_INVALID;
+                    break;
+                }
+                // Skip the unused-bits octet to reach RSAPublicKey SEQUENCE
+                uint8_t *pRsaPubKey = pxObjectValue + data_index + 1;
+                rsaPubKeyLen = pubKeyLen - 1;
+                if (pRsaPubKey[0] != 0x30) {
+                    PKCS11_PRINT(
+                        "ERROR: C_GetAttributeValue: CKA_MODULUS: RSAPublicKey SEQUENCE missing\r\n"
+                    );
+                    xResult = CKR_DATA_INVALID;
+                    break;
+                }
 
                 uint8_t *pModulus = Find_TLV_Tag(
-                    pPubKey,
+                    pRsaPubKey,
+                    rsaPubKeyLen,
                     0x02,  // Tag for the modulus (DER INTEGER)
                     &iModulusLen
                 );
-
-                modulus_length = GetBERlen(pModulus, &data_index);
                 if (pModulus == NULL) {
-                    xResult = get_object_value(xPalHandle_Modulus, &pxObjectValue, &ulLength);
+                    PKCS11_PRINT("ERROR: C_GetAttributeValue: CKA_MODULUS: INTEGER missing\r\n");
+                    xResult = CKR_DATA_INVALID;
+                    break;
+                }
+
+                // Extract the Modulus
+                data_index = 1;  // Skip the INTEGER tag
+                modulus_length = der_read_length(pModulus, iModulusLen, &data_index);
+                if (modulus_length <= 0) {
+                    PKCS11_PRINT("ERROR: C_GetAttributeValue: CKA_MODULUS: invalid INTEGER\r\n");
+                    xResult = CKR_DATA_INVALID;
+                    break;
+                }
+                pModulus += data_index;
+
+                /* CKA_MODULUS is an unsigned big-endian value: drop the DER INTEGER sign byte */
+                if (modulus_length > 1 && pModulus[0] == 0x00) {
+                    pModulus++;
+                    modulus_length--;
                 }
                 xResult = check_and_copy_attribute(
                     xObject,
                     "CKA_MODULUS",
                     pxTemplate,
                     iAttrib,
-                    (void *)pModulus + data_index,
+                    (void *)pModulus,
                     modulus_length
                 );
             } break;
@@ -4092,8 +4415,9 @@ CK_DEFINE_FUNCTION(CK_RV, C_GetAttributeValue)
                 );
                 break;
             case CKA_PUBLIC_EXPONENT:
-                if (pxSession->key_alg_id == OPTIGA_RSA_KEY_2048_BIT_EXPONENTIAL
-                    || OPTIGA_RSA_KEY_1024_BIT_EXPONENTIAL) {
+                if ((xClass == CKO_PRIVATE_KEY || xClass == CKO_PUBLIC_KEY)
+                    && (optiga_objects_list[xPalHandle].slot_id == 0x04
+                        || optiga_objects_list[xPalHandle].slot_id == 0x05)) {
                     xResult = check_and_copy_attribute(
                         xObject,
                         "CKA_PUBLIC_EXPONENT",
@@ -4116,27 +4440,26 @@ CK_DEFINE_FUNCTION(CK_RV, C_GetAttributeValue)
             case CKA_EXPONENT_1:
             case CKA_EXPONENT_2:
             case CKA_COEFFICIENT:
-                return CKR_ATTRIBUTE_SENSITIVE;
+                xFinalResult = CKR_ATTRIBUTE_SENSITIVE;
+                break;
             /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
             default:
                 if ((unsigned int)(pxTemplate[iAttrib].type) >= 0x800) {
-                    xResult = CKR_ATTRIBUTE_TYPE_INVALID;
+                    xFinalResult = CKR_ATTRIBUTE_TYPE_INVALID;
                     break;
                 }
                 PKCS11_PRINT(
                     "WARNING: C_GetAttributeValue: Unknown attribute 0x%X ignored, returned FALSE\r\n",
                     (int)(pxTemplate[iAttrib].type)
                 );
-                pxTemplate[iAttrib].pValue = CK_FALSE;
                 pxTemplate[iAttrib].ulValueLen =
-                    sizeof(CK_BBOOL);  // Ignore unknown attributes, return FALSE
+                    CK_UNAVAILABLE_INFORMATION;  // Ignore unknown attributes, return FALSE
         }
     }
     //  PKCS11_PRINT_TEMPLATE(pxTemplate, ulCount)
 
-get_object_exit:
     get_object_value_cleanup(pxObjectValue); /* Free the buffer where object was stored. */
-    return xResult;
+    return (xFinalResult == CK_TRUE) ? xResult : xFinalResult;
 }
 /**************************************************************************
  * @brief Begin an enumeration sequence for the objects of the specified type.
@@ -4170,9 +4493,6 @@ CK_DEFINE_FUNCTION(CK_RV, C_FindObjectsInit)
         PKCS11_DEBUG("TRACE: C_FindObjectsInit: No template provided. Search all objects\r\n");
         pxSession->find_object_init = CK_TRUE;
         return CKR_OK;
-    } else if (pxTemplate->ulValueLen > MAX_LABEL_LENGTH) {
-        PKCS11_PRINT("ERROR: C_FindObjectsInit: Invalid object label in template.\r\n");
-        return CKR_ARGUMENTS_BAD;
     }
     PKCS11_PRINT_TEMPLATE(pxTemplate, ulCount)
 
@@ -4201,7 +4521,12 @@ CK_DEFINE_FUNCTION(CK_RV, C_FindObjectsInit)
                 break;
 
             case CKA_LABEL:  // Search by LABEL
+                if (xAttribute.pValue == NULL || xAttribute.ulValueLen > MAX_LABEL_LENGTH) {
+                    PKCS11_PRINT("ERROR: C_FindObjectsInit: Invalid object label in template.\r\n");
+                    return CKR_ARGUMENTS_BAD;
+                }
                 memcpy(pxSession->find_object_label, xAttribute.pValue, xAttribute.ulValueLen);
+                pxSession->find_object_label[xAttribute.ulValueLen] = '\0';
                 pxSession->find_object_length = xAttribute.ulValueLen;
                 pxSession->find_object_init = CK_TRUE;
 
@@ -4213,6 +4538,9 @@ CK_DEFINE_FUNCTION(CK_RV, C_FindObjectsInit)
                 break;
 
             case CKA_ID:  // Search by ID
+                if (xAttribute.pValue == NULL || xAttribute.ulValueLen == 0) {
+                    return CKR_ARGUMENTS_BAD;
+                }
                 if (xAttribute.ulValueLen > sizeof(byteID))
                     xAttribute.ulValueLen = sizeof(byteID);
                 memcpy(byteID, xAttribute.pValue, xAttribute.ulValueLen);
@@ -4262,12 +4590,7 @@ CK_DEFINE_FUNCTION(CK_RV, C_FindObjects)
  CK_ULONG_PTR pulObjectCount) {
     PKCS11_MODULE_INITIALIZED_AND_SESSION_VALID(xSession);
 
-    CK_BYTE_PTR pcObjectValue = NULL;
-    uint32_t xObjectLength = 0;
-    CK_BBOOL xIsPrivate = CK_TRUE;
-    CK_BYTE xByte = 0;
     CK_OBJECT_HANDLE xPalHandle = CK_INVALID_HANDLE;
-    uint16_t uObjCount;
 
     PKCS11_DEBUG(
         "TRACE: C_FindObjects: Slot: %d. Counter: %d MaxCount:%d\r\n",
@@ -4322,6 +4645,7 @@ CK_DEFINE_FUNCTION(CK_RV, C_FindObjects)
         xPalHandle = find_object_by_label(
             pxSession->slot_id,
             (char *)pxSession->find_object_label,
+            pxSession->find_object_length,
             NULL
         ); /* find specific object by label */
         if (xPalHandle == CK_INVALID_HANDLE) {
@@ -4345,7 +4669,8 @@ CK_DEFINE_FUNCTION(CK_RV, C_FindObjects)
     }
     /*- - - - - - - - - no label or ID provided, find all objects in this slot - - - - - - - - - */
     else {
-        for (uObjCount = 0; pxSession->find_object_counter < PKCS11_SLOT_MAX_OBJECTS;
+        for (; (pxSession->find_object_counter < PKCS11_SLOT_MAX_OBJECTS)
+               && ((*pulObjectCount) < ulMaxObjectCount);
              pxSession->find_object_counter++) {
             xPalHandle = supported_slots_mechanisms_list[pxSession->slot_id]
                              .logical_object_handle[pxSession->find_object_counter];
@@ -4356,21 +4681,14 @@ CK_DEFINE_FUNCTION(CK_RV, C_FindObjects)
                 && pxSession->find_object_class != optiga_objects_list[xPalHandle].object_class)
                 continue;
 
-            *pxObject = xPalHandle;
-            pxObject += sizeof(CK_OBJECT_HANDLE);
+            *pxObject++ = xPalHandle;
             (*pulObjectCount)++;
             PKCS11_DEBUG(
                 "TRACE: C_FindObjects: Object found: %s\r\n",
                 optiga_objects_list[xPalHandle].text_label
             );
-            if (++uObjCount >= ulMaxObjectCount) {
-                pxSession->find_object_counter++;
-                return CKR_OK;
-            }
         }
-        /* Find complete, no more objects for this slot */
-        *pxObject = CK_INVALID_HANDLE;
-        *pulObjectCount = 0;
+        /* Find complete, no more objects for this slot: keep the objects collected so far */
         return CKR_OK;
     }
 }
@@ -4421,10 +4739,14 @@ CK_DEFINE_FUNCTION(CK_RV, C_GenerateKeyPair)
     long lOptigaOid_public = 0;
 
     optiga_rsa_key_type_t rsa_key_type = 0;
-    uint8_t key_usage;
+    uint8_t key_usage = 0;
     long optiga_timeout = BUSY_WAIT_TIME_OUT;
 
     do {
+        if (pxMechanism == NULL || pxPublicKeyTemplate == NULL || pxPrivateKeyTemplate == NULL
+            || pxPublicKey == NULL || pxPrivateKey == NULL) {
+            return CKR_ARGUMENTS_BAD;
+        }
         PKCS11_DEBUG("TRACE: C_GenerateKeyPair: session: 0x%p\r\n", (void *)pxSession);
 
         if (pxSession->slot_id >= PKCS11_MAX_SLOTS) {
@@ -4464,6 +4786,7 @@ CK_DEFINE_FUNCTION(CK_RV, C_GenerateKeyPair)
             xPalPrivate = find_object_by_label(
                 pxSession->slot_id,
                 (char *)pxPrivateLabel->pValue,
+                pxPrivateLabel->ulValueLen,
                 &lOptigaOid_private
             );
         } else /* Client doesn't provide PRIVATE LABEL - use hardcode Optiga private key OID for a specified slot */
@@ -4498,6 +4821,7 @@ CK_DEFINE_FUNCTION(CK_RV, C_GenerateKeyPair)
             xPalPublic = find_object_by_label(
                 pxSession->slot_id,
                 (char *)pxPublicLabel->pValue,
+                pxPublicLabel->ulValueLen,
                 &lOptigaOid_public
             );
         } else {
@@ -4743,6 +5067,9 @@ CK_DEFINE_FUNCTION(CK_RV, C_Sign)
         PKCS11_PRINT("ERROR: C_Sign: Wrong arguments: pulSignatureLen or ulDataLen is null\r\n");
         return CKR_ARGUMENTS_BAD;
     }
+    if (pucData == NULL) {
+        return CKR_ARGUMENTS_BAD;
+    }
 
     /* Caller trying to determine the length of the buffer needed to hold the signature */
     if (*pulSignatureLen == 0) {
@@ -4759,6 +5086,9 @@ CK_DEFINE_FUNCTION(CK_RV, C_Sign)
         );
         return CKR_BUFFER_TOO_SMALL;
     }
+    if (pucSignature == NULL) {
+        return CKR_ARGUMENTS_BAD;
+    }
     if (0 == pxSession->sign_key_oid) {
         PKCS11_PRINT("ERROR: C_Sign: Wrong OID was provided in C_SignInit\r\n");
         return CKR_ARGUMENTS_BAD;
@@ -4771,12 +5101,13 @@ CK_DEFINE_FUNCTION(CK_RV, C_Sign)
         pucData,
         ulDataLen,
         pucSignature,
-        pxSession->signature_size
+        &pxSession->signature_size
     );
     if (optiga_lib_return != OPTIGA_LIB_SUCCESS)
         return CKR_FUNCTION_FAILED;
     *pulSignatureLen = pxSession->signature_size;
     pxSession->sign_mechanism = pkcs11NO_OPERATION;
+    pxSession->sign_init_done = CK_FALSE;
     return xResult;
 }
 /**************************************************************************
@@ -4795,7 +5126,7 @@ CK_DEFINE_FUNCTION(CK_RV, C_SignFinal)
 (CK_SESSION_HANDLE xSession, CK_BYTE_PTR signature, CK_ULONG_PTR signature_len) {
     PKCS11_MODULE_INITIALIZED_AND_SESSION_VALID(xSession);
     PKCS11_DEBUG("TRACE: C_SignFinal - NOT IMPLEMENTED !!!\r\n");
-    return CKR_OK;
+    return CKR_FUNCTION_NOT_SUPPORTED;
 }
 /**************************************************************************
  * @brief Begin a digital signature verification.
@@ -4827,13 +5158,13 @@ CK_DEFINE_FUNCTION(CK_RV, C_VerifyInit)
         pxSession->key_object_handle = xPalHandle;
 
         /* Check that the mechanism and key type are compatible, supported. */
-        if (pxSession->signature_size = check_signature_scheme_get_signature_size(
-                                            pxSession,
-                                            pxMechanism->mechanism,
-                                            0,
-                                            xPalHandle
-                                        )
-                                        == 0) {
+        pxSession->signature_size = check_signature_scheme_get_signature_size(
+            pxSession,
+            pxMechanism->mechanism,
+            0,
+            xPalHandle
+        );
+        if (pxSession->signature_size == 0) {
             PKCS11_PRINT(
                 "ERROR: C_VerifyInit: Invalid mechanism: 0x%X\r\n",
                 pxMechanism->mechanism
@@ -4952,10 +5283,14 @@ CK_DEFINE_FUNCTION(CK_RV, C_Verify)
             PKCS11_PRINT("ERROR: C_Verify: Failed to extract Public Key from Optiga\r\n");
             return CKR_DEVICE_ERROR;
         }
-        int bit_string_pos, pubkey_length;
-        bit_string_pos = find_public_key_in_der(temp, &pubkey_length);
-        uint8_t pubkey[pubkey_length];
-        memmove(pubkey, temp + bit_string_pos, pubkey_length);
+        int bit_string_pos, pubkey_length = 0;
+        bit_string_pos = find_public_key_in_der(temp, tempLen, &pubkey_length);
+        if (bit_string_pos < 0 || pubkey_length <= 0) {
+            PKCS11_PRINT("ERROR: C_Verify: Malformed public key in Optiga object\r\n");
+            xResult = CKR_DEVICE_ERROR;
+            break;
+        }
+        uint8_t *pubkey = temp + bit_string_pos;
         HEXDUMP("Pub.Key: ", pubkey, pubkey_length);
 
         /*- - - - - - - - Perform an ECDSA verification. - - - - - - - - */
@@ -5027,7 +5362,7 @@ CK_DEFINE_FUNCTION(CK_RV, C_VerifyUpdate)
 (CK_SESSION_HANDLE xSession, CK_BYTE_PTR part, CK_ULONG part_len) {
     PKCS11_MODULE_INITIALIZED_AND_SESSION_VALID(xSession);
     HEXDUMP("TRACE: C_VerifyUpdate - NOT IMPLEMENTED !!!: Data: ", part, part_len);
-    return CKR_OK;
+    return CKR_FUNCTION_NOT_SUPPORTED;
 }
 /**************************************************************************
     C_VerifyFinal                                   !!! NOT SUPPORTED
@@ -5036,7 +5371,7 @@ CK_DEFINE_FUNCTION(CK_RV, C_VerifyFinal)
 (CK_SESSION_HANDLE xSession, CK_BYTE_PTR signature, CK_ULONG signature_len) {
     PKCS11_MODULE_INITIALIZED_AND_SESSION_VALID(xSession);
     PKCS11_DEBUG("TRACE: C_VerifyFinal - NOT IMPLEMENTED !!!\r\n");
-    return CKR_OK;
+    return CKR_FUNCTION_NOT_SUPPORTED;
 }
 /**************************************************************************
  * @brief Generate cryptographically random bytes.
@@ -5170,6 +5505,8 @@ CK_DEFINE_FUNCTION(CK_RV, C_Encrypt)
     uint16_t tempLen = sizeof(temp);
     uint8_t key_type;
     uint16_t key_size_bytes = pxSession->rsa_key_size / 8;
+    uint16_t encrypted_len;
+    int bit_string_pos, pubkey_length = 0;
     public_key_from_host_t xPublicKeyDetails = {0};
 
     HEXDUMP("TRACE: C_Encrypt: Data: ", pxData, ulDataLen);
@@ -5219,13 +5556,19 @@ CK_DEFINE_FUNCTION(CK_RV, C_Encrypt)
             PKCS11_PRINT("ERROR: C_Encrypt: Failed to extract Public Key from Optiga\r\n");
             return CKR_DEVICE_ERROR;
         }
+        bit_string_pos = find_public_key_in_der(temp, tempLen, &pubkey_length);
+        if (bit_string_pos < 0 || pubkey_length <= 0) {
+            PKCS11_PRINT("ERROR: C_Encrypt: Malformed public key in object\r\n");
+            return CKR_DEVICE_ERROR;
+        }
 
         trustm_TimerStart();
         trustm_crypt_ShieldedConnection(OPTIGA_COMMS_FULL_PROTECTION);
 
-        xPublicKeyDetails.public_key = temp;
-        xPublicKeyDetails.length = tempLen;
+        xPublicKeyDetails.public_key = temp + bit_string_pos;
+        xPublicKeyDetails.length = pubkey_length;
         xPublicKeyDetails.key_type = key_type;
+        encrypted_len = (*pxulEncryptedDataLen > 0xFFFF) ? 0xFFFF : (uint16_t)*pxulEncryptedDataLen;
 
         optiga_lib_return = optiga_crypt_rsa_encrypt_message(
             pkcs11_context.object_list.optiga_crypt_instance,
@@ -5237,7 +5580,7 @@ CK_DEFINE_FUNCTION(CK_RV, C_Encrypt)
             OPTIGA_CRYPT_HOST_DATA,
             &xPublicKeyDetails,
             pxEncryptedData,
-            (uint16_t *)pxulEncryptedDataLen
+            &encrypted_len
         );
 
         trustm_CheckStatus_WaitForCompletion(
@@ -5250,6 +5593,7 @@ CK_DEFINE_FUNCTION(CK_RV, C_Encrypt)
             xResult = CKR_ENCRYPTED_DATA_INVALID;
             break;
         }
+        *pxulEncryptedDataLen = encrypted_len;
     } while (0);
     return xResult;
 }
@@ -5264,7 +5608,7 @@ CK_DEFINE_FUNCTION(CK_RV, C_EncryptUpdate)
  CK_ULONG_PTR encrypted_part_len) {
     PKCS11_MODULE_INITIALIZED_AND_SESSION_VALID(xSession);
     HEXDUMP("TRACE: C_EncryptUpdate - NOT IMPLEMENTED !!!: Data: ", part, part_len);
-    return CKR_OK;
+    return CKR_FUNCTION_NOT_SUPPORTED;
 }
 /**************************************************************************
     C_EncryptFinal                                 !!!JC  NOT CHECKED YET
@@ -5274,7 +5618,7 @@ CK_DEFINE_FUNCTION(CK_RV, C_EncryptFinal)
 ) {
     PKCS11_MODULE_INITIALIZED_AND_SESSION_VALID(xSession);
     PKCS11_DEBUG("TRACE: C_EncryptFinal - NOT IMPLEMENTED !!!\r\n");
-    return CKR_OK;
+    return CKR_FUNCTION_NOT_SUPPORTED;
 }
 /**************************************************************************
     C_DecryptInit                                 !!!JC  NOT CHECKED YET
@@ -5324,6 +5668,7 @@ CK_DEFINE_FUNCTION(CK_RV, C_Decrypt)
     optiga_lib_status_t optiga_lib_return = OPTIGA_UTIL_ERROR;
     uint8_t key_type;
     uint16_t key_size_bytes = pxSession->rsa_key_size / 8;
+    uint16_t decrypted_len;
 
     HEXDUMP("TRACE: C_Decrypt: Data: ", encrypted_data, encrypted_data_len);
     do {
@@ -5358,6 +5703,7 @@ CK_DEFINE_FUNCTION(CK_RV, C_Decrypt)
 
         trustm_TimerStart();
         trustm_crypt_ShieldedConnection(OPTIGA_COMMS_FULL_PROTECTION);
+        decrypted_len = (*data_len > 0xFFFF) ? 0xFFFF : (uint16_t)*data_len;
 
         optiga_lib_return = optiga_crypt_rsa_decrypt_and_export(
             pkcs11_context.object_list.optiga_crypt_instance,
@@ -5368,7 +5714,7 @@ CK_DEFINE_FUNCTION(CK_RV, C_Decrypt)
             0,
             pxSession->decryption_key_oid,
             data,
-            (uint16_t *)data_len
+            &decrypted_len
         );
 
         trustm_CheckStatus_WaitForCompletion(
@@ -5381,6 +5727,7 @@ CK_DEFINE_FUNCTION(CK_RV, C_Decrypt)
             xResult = CKR_ENCRYPTED_DATA_INVALID;
             break;
         }
+        *data_len = decrypted_len;
     } while (0);
     return xResult;
 }
@@ -5399,7 +5746,7 @@ CK_DEFINE_FUNCTION(CK_RV, C_DecryptUpdate)
         encrypted_part,
         encrypted_part_len
     );
-    return CKR_OK;
+    return CKR_FUNCTION_NOT_SUPPORTED;
 }
 /**************************************************************************
     C_DecryptFinal                                 !!!JC  NOT CHECKED YET
@@ -5408,14 +5755,14 @@ CK_DEFINE_FUNCTION(CK_RV, C_DecryptFinal)
 (CK_SESSION_HANDLE xSession, CK_BYTE_PTR last_part, CK_ULONG_PTR last_part_len) {
     PKCS11_MODULE_INITIALIZED_AND_SESSION_VALID(xSession);
     PKCS11_DEBUG("TRACE: C_DecryptFinal - NOT IMPLEMENTED !!!\r\n");
-    return CKR_OK;
+    return CKR_FUNCTION_NOT_SUPPORTED;
 }
 /**************************************************************************
     C_DigestInit                        Only SHA256 supported
  **************************************************************************/
 CK_DEFINE_FUNCTION(CK_RV, C_DigestInit)(CK_SESSION_HANDLE xSession, CK_MECHANISM_PTR pMechanism) {
     PKCS11_MODULE_INITIALIZED_AND_SESSION_VALID(xSession);
-    int lib_return = OPTIGA_UTIL_ERROR;
+    psa_status_t return_value;
     PKCS11_PRINT_MECHANISM(pMechanism)
 
     if (pMechanism->mechanism != CKM_SHA256) {
@@ -5451,11 +5798,12 @@ CK_DEFINE_FUNCTION(CK_RV, C_DigestInit)(CK_SESSION_HANDLE xSession, CK_MECHANISM
         return CKR_FUNCTION_FAILED;
     }
 #else
-    mbedtls_sha256_init(&pxSession->sha256_ctx);
-    if ((lib_return = mbedtls_sha256_starts_ret(&pxSession->sha256_ctx, 0)) != 0) {
+    pxSession->sha_ctx = psa_hash_operation_init();
+    return_value = psa_hash_setup(&pxSession->sha_ctx, PSA_ALG_SHA_256);
+    if (return_value != PSA_SUCCESS) {
         PKCS11_PRINT(
-            "ERROR: C_DigestInit: Failed in mbedtls_sha256_starts_ret. Error: 0x%X\r\n",
-            lib_return
+            "ERROR: C_DigestInit: Failed in psa_hash_setup. Error: 0x%X\r\n",
+            return_value
         );
         return CKR_FUNCTION_FAILED;
     }
@@ -5470,7 +5818,7 @@ CK_DEFINE_FUNCTION(CK_RV, C_DigestInit)(CK_SESSION_HANDLE xSession, CK_MECHANISM
 CK_DEFINE_FUNCTION(CK_RV, C_DigestUpdate)
 (CK_SESSION_HANDLE xSession, CK_BYTE_PTR pPart, CK_ULONG ulPartLen) {
     PKCS11_MODULE_INITIALIZED_AND_SESSION_VALID(xSession);
-    int lib_return = OPTIGA_UTIL_ERROR;
+    psa_status_t return_value;
 
     if (pxSession->operation_in_progress != CKM_SHA256) {
         PKCS11_PRINT("ERROR: C_DigestUpdate: Digest operation not initialized\r\n");
@@ -5507,11 +5855,13 @@ CK_DEFINE_FUNCTION(CK_RV, C_DigestUpdate)
         return CKR_FUNCTION_FAILED;
     }
 #else
-    if ((lib_return = mbedtls_sha256_update_ret(&pxSession->sha256_ctx, pPart, ulPartLen)) != 0) {
+    return_value = psa_hash_update(&pxSession->sha_ctx, pPart, ulPartLen);
+    if (return_value != PSA_SUCCESS) {
         PKCS11_PRINT(
-            "ERROR: C_DigestUpdate: Failed in mbedtls_sha256_update_ret. Error: 0x%X\r\n",
-            lib_return
+            "ERROR: C_DigestUpdate: Failed in psa_hash_update. Error: 0x%X\r\n",
+            return_value
         );
+        psa_hash_abort(&pxSession->sha_ctx);
         return CKR_FUNCTION_FAILED;
     }
 #endif
@@ -5523,8 +5873,8 @@ CK_DEFINE_FUNCTION(CK_RV, C_DigestUpdate)
 CK_DEFINE_FUNCTION(CK_RV, C_DigestFinal)
 (CK_SESSION_HANDLE xSession, CK_BYTE_PTR pDigest, CK_ULONG_PTR pulDigestLen) {
     PKCS11_MODULE_INITIALIZED_AND_SESSION_VALID(xSession);
-    int lib_return = OPTIGA_UTIL_ERROR;
-
+    psa_status_t return_value;
+    size_t hash_length;
     if (pxSession->operation_in_progress != CKM_SHA256) {
         pxSession->operation_in_progress = pkcs11NO_OPERATION;
         PKCS11_PRINT("ERROR: C_DigestFinal: Digest operation not initialized\r\n");
@@ -5568,16 +5918,17 @@ CK_DEFINE_FUNCTION(CK_RV, C_DigestFinal)
         return CKR_FUNCTION_FAILED;
     }
 #else
-    if ((lib_return = mbedtls_sha256_finish_ret(&pxSession->sha256_ctx, pDigest)) != 0) {
+    return_value = psa_hash_finish(&pxSession->sha_ctx, pDigest, *pulDigestLen, &hash_length);
+    if (return_value != PSA_SUCCESS || hash_length != pkcs11SHA256_DIGEST_LENGTH) {
         PKCS11_PRINT(
-            "ERROR: C_DigestFinal: Failed in mbedtls_sha256_finish_ret. Error: 0x%X\r\n",
-            lib_return
+            "ERROR: C_DigestFinal: Failed in psa_hash_finish. Error: 0x%X\r\n",
+            return_value
         );
-        mbedtls_sha256_free(&pxSession->sha256_ctx);
+        psa_hash_abort(&pxSession->sha_ctx);
         pxSession->operation_in_progress = pkcs11NO_OPERATION;
         return CKR_FUNCTION_FAILED;
     }
-    mbedtls_sha256_free(&pxSession->sha256_ctx);
+    psa_hash_abort(&pxSession->sha_ctx);
 #endif
     pxSession->operation_in_progress = pkcs11NO_OPERATION;
     *pulDigestLen = pkcs11SHA256_DIGEST_LENGTH;
@@ -5613,8 +5964,8 @@ CK_DEFINE_FUNCTION(CK_RV, C_Digest)
  CK_BYTE_PTR pDigest,
  CK_ULONG_PTR pulDigestLen) {
     PKCS11_MODULE_INITIALIZED_AND_SESSION_VALID(xSession);
-    int lib_return = OPTIGA_UTIL_ERROR;
-
+    psa_status_t return_value;
+    size_t hash_length;
     if (pxSession->operation_in_progress != CKM_SHA256) {
         pxSession->operation_in_progress = pkcs11NO_OPERATION;
         PKCS11_PRINT("ERROR: C_Digest: Digest operation not initialized\r\n");
@@ -5688,25 +6039,22 @@ CK_DEFINE_FUNCTION(CK_RV, C_Digest)
     }
 
 #else
-    if ((lib_return = mbedtls_sha256_update_ret(&pxSession->sha256_ctx, pData, ulDataLen)) != 0) {
-        PKCS11_PRINT(
-            "ERROR: C_Digest: Failed in mbedtls_sha256_update_ret. Error: 0x%X\r\n",
-            lib_return
-        );
-        mbedtls_sha256_free(&pxSession->sha256_ctx);
+    return_value = psa_hash_update(&pxSession->sha_ctx, pData, ulDataLen);
+    if (return_value != PSA_SUCCESS) {
+        PKCS11_PRINT("ERROR: C_Digest: Failed in psa_hash_update. Error: 0x%X\r\n", return_value);
+        psa_hash_abort(&pxSession->sha_ctx);
         pxSession->operation_in_progress = pkcs11NO_OPERATION;
         return CKR_FUNCTION_FAILED;
     }
-    if ((lib_return = mbedtls_sha256_finish_ret(&pxSession->sha256_ctx, pDigest)) != 0) {
-        PKCS11_PRINT(
-            "ERROR: C_Digest: Failed in mbedtls_sha256_finish_ret. Error: 0x%X\r\n",
-            lib_return
-        );
-        mbedtls_sha256_free(&pxSession->sha256_ctx);
+
+    return_value = psa_hash_finish(&pxSession->sha_ctx, pDigest, *pulDigestLen, &hash_length);
+    if (return_value != PSA_SUCCESS) {
+        PKCS11_PRINT("ERROR: C_Digest: Failed in psa_hash_finish. Error: 0x%X\r\n", return_value);
+        psa_hash_abort(&pxSession->sha_ctx);
         pxSession->operation_in_progress = pkcs11NO_OPERATION;
         return CKR_FUNCTION_FAILED;
     }
-    mbedtls_sha256_free(&pxSession->sha256_ctx);
+
 #endif
     pxSession->operation_in_progress = pkcs11NO_OPERATION;
     *pulDigestLen = pkcs11SHA256_DIGEST_LENGTH;
