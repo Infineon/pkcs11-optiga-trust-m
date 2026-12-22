@@ -82,7 +82,7 @@ export CLIENT_ID=arn:aws:iot:us-west-2:767398033664:thing/Rpi-TrustM-PKCS11
   Certificates "mycert0.pem" and will be found in the certificate directory.
 
 
-- Run "generate_cert_slot1.sh" script to generate certificate for slot 1
+- Run "generate_cert_slot1.sh" script to generate certificate for slot 1 (ECC P-384 device key, signed by an ECC P-521 Test CA)
 
   ```bash
   chmod +x generate_cert_slot1.sh
