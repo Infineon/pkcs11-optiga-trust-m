@@ -1,4 +1,12 @@
+## 2.26.0 (2026-12-22)
+
+* Added ECC/RSA support for PKCS11 through OpenSSL Provider interface
+* Upgraded submodule to v5.8.3, Migrate the mbedtls support to mbedtls4.x
+* Updated the test scripts to use ECC384 as default 
+* Added example to use Trust M on Nginx server side
+
 ## 2.25.0 (2025-01-23)
+
 * Added RSA support for PKCS11 tools and OpenSSL Engine interface
 * Added ECC256 support for PKCS11 through OpenSSL Engine interface
 

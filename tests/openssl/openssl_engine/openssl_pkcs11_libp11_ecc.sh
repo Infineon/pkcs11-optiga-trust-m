@@ -13,7 +13,7 @@ declare -i ErrorCount=0
 
 clear
 
-echo "Worked pkcs11 engine command examples for ECC256:"
+echo "Worked pkcs11 engine command examples for ECC384:"
 echo "=================================================="
 
 echo "======> Detecting OpenSSL Version"
@@ -30,7 +30,7 @@ echo "Detected OpenSSL Version: $OPENSSL_VERSION"
 #~ ./pd --list-objects --slot 1
 
 echo "======>Generate ECC key pair"	
-./pd --slot 1 --keypairgen --key-type EC:secp256r1
+./pd --slot 1 --keypairgen --key-type EC:secp384r1
 ./pd --slot 1 --label PubKey --read-object --type data --output-file Token1PubKey.der
 openssl ec -pubin -inform DER -in Token1PubKey.der -out Token1PubKey.pem
 xxd Token1PubKey.pem
